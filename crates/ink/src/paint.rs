@@ -4,6 +4,85 @@ use pangocairo::{
     functions::{create_layout, show_layout},
     pango::{FontDescription, SCALE, Weight},
 };
+use winnerboard_graphics::{Batch, Blend, Device, Image, Vertex};
+
+pub struct Gpu {
+    device: Device,
+    target: Option<Image>,
+    vertices: Vec<Vertex>,
+}
+
+impl Gpu {
+    pub fn new() -> Option<Self> {
+        Some(Self {
+            device: Device::client("Ink")?,
+            target: None,
+            vertices: Vec::new(),
+        })
+    }
+}
+
+struct InkFrame<'a> {
+    device: &'a mut Device,
+    target: &'a Image,
+    vertices: &'a mut Vec<Vertex>,
+    clear: Option<[f32; 4]>,
+}
+
+impl InkFrame<'_> {
+    fn segment(
+        &mut self,
+        (x, y): (f64, f64),
+        (end_x, end_y): (f64, f64),
+        radius: f64,
+        eraser: bool,
+    ) -> std::io::Result<()> {
+        let (dx, dy) = (end_x - x, end_y - y);
+        let length = dx.hypot(dy);
+        let (tx, ty) = if length == 0. {
+            (1., 0.)
+        } else {
+            (dx / length, dy / length)
+        };
+        let pad = radius + 0.5;
+        let corner = |u: f64, v: f64| Vertex {
+            position: [(x + tx * u - ty * v) as f32, (y + ty * u + tx * v) as f32],
+            uv: [u as f32, v as f32],
+            color: [length as f32, radius as f32, u8::from(eraser) as f32, 0.],
+        };
+        let a = corner(-pad, -pad);
+        let b = corner(length + pad, -pad);
+        let c = corner(length + pad, pad);
+        let d = corner(-pad, pad);
+        self.vertices.extend([a, b, c, a, c, d]);
+        if self.vertices.len() >= 4096 * 6 {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.vertices.is_empty() && self.clear.is_none() {
+            return Ok(());
+        }
+        let batch = Batch {
+            texture: None,
+            linear: false,
+            clip: [0, 48, self.target.width(), self.target.height() - 48],
+            range: 0..self.vertices.len() as u32,
+            blend: Blend::Ink,
+        };
+        let batches = if self.vertices.is_empty() {
+            &[][..]
+        } else {
+            std::slice::from_ref(&batch)
+        };
+        self.device
+            .draw(self.target, self.vertices, batches, self.clear.take())?;
+        self.vertices.clear();
+        Ok(())
+    }
+}
 
 fn width(sample: &Sample) -> f64 {
     sample.pressure.map_or(2.6, |p| 0.9 + 5.2 * p.sqrt())
@@ -25,11 +104,12 @@ pub struct Canvas {
     toolbar: (bool, bool, Option<&'static str>),
 }
 
-pub fn draw(
-    document: &mut Document,
+pub fn draw<'a>(
+    document: &'a mut Document,
+    gpu: &mut Option<Gpu>,
     w: i32,
     h: i32,
-) -> crate::Result<(&mut ImageSurface, [i32; 4])> {
+) -> crate::Result<(&'a mut ImageSurface, [i32; 4])> {
     let toolbar = (
         document.eraser,
         document.pen_only,
@@ -45,39 +125,97 @@ pub fn draw(
             toolbar,
         },
     };
+    let damage = if h > 48
+        && let Some(renderer) = gpu
+    {
+        match render(document, &mut canvas, rebuild, Some(renderer)) {
+            Ok(damage) => damage,
+            Err(error) => {
+                eprintln!("Ink: GPU rendering failed: {error}; switching to Cairo");
+                *gpu = None;
+                render(document, &mut canvas, true, None)?
+            }
+        }
+    } else {
+        render(document, &mut canvas, rebuild, None)?
+    };
+    canvas.strokes = document.completed().len();
+    canvas.points = document.active().map_or(0, |stroke| stroke.points.len());
+    let damage = if canvas.toolbar != toolbar || damage == [0, 0, w, h] {
+        draw_toolbar(document, &Context::new(&canvas.image)?, w)?;
+        canvas.toolbar = toolbar;
+        [0, 0, w, h]
+    } else {
+        damage
+    };
+    Ok((&mut document.base.insert(canvas).image, damage))
+}
+
+fn render(
+    document: &Document,
+    canvas: &mut Canvas,
+    rebuild: bool,
+    gpu: Option<&mut Gpu>,
+) -> crate::Result<[i32; 4]> {
+    let (w, h) = (canvas.image.width(), canvas.image.height());
     let ctx = Context::new(&canvas.image)?;
-    if rebuild {
-        ctx.set_source_rgb(1., 1., 1.);
-        ctx.paint()?;
-    }
+    let mut frame = if let Some(gpu) = gpu {
+        let target = match &gpu.target {
+            Some(target) if target.width() == w as u32 && target.height() == h as u32 => target,
+            _ => gpu.target.insert(gpu.device.target(w as u32, h as u32)?),
+        };
+        Some(InkFrame {
+            device: &mut gpu.device,
+            target,
+            vertices: &mut gpu.vertices,
+            clear: rebuild.then_some([1.; 4]),
+        })
+    } else {
+        if rebuild {
+            ctx.set_source_rgb(1., 1., 1.);
+            ctx.paint()?;
+        }
+        None
+    };
     viewport(document, &ctx, w, h)?;
     // A finished stroke keeps its already painted prefix when it moves into completed().
     let [left, top, right, bottom] = layer(
         document,
         &ctx,
-        document.completed()[canvas.strokes..]
+        document.completed()[if rebuild { 0 } else { canvas.strokes }..]
             .iter()
             .chain(document.active()),
-        canvas.points,
+        if rebuild { 0 } else { canvas.points },
         rebuild,
+        frame.as_mut(),
     )?;
-    canvas.strokes = document.completed().len();
-    canvas.points = document.active().map_or(0, |stroke| stroke.points.len());
-    let (x0, y0) = ctx.user_to_device(left, top);
-    let (x1, y1) = ctx.user_to_device(right, bottom);
-    ctx.restore()?;
-    let damage = if rebuild || canvas.toolbar != toolbar {
-        draw_toolbar(document, &ctx, w)?;
-        canvas.toolbar = toolbar;
+    let damage = if rebuild {
         [0, 0, w, h]
     } else {
+        let (x0, y0) = ctx.user_to_device(left, top);
+        let (x1, y1) = ctx.user_to_device(right, bottom);
         let x = (x0.floor() - 1.).clamp(0., w.into()) as i32;
-        let y = (y0.floor() - 1.).clamp(0., h.into()) as i32;
+        let y = (y0.floor() - 1.).clamp(48., h.max(48).into()) as i32;
         let end_x = (x1.ceil() + 1.).clamp(0., w.into()) as i32;
         let end_y = (y1.ceil() + 1.).clamp(0., h.into()) as i32;
         [x, y, end_x - x, end_y - y]
     };
-    Ok((&mut document.base.insert(canvas).image, damage))
+    ctx.restore()?;
+    drop(ctx);
+    if let Some(mut frame) = frame {
+        frame.flush()?;
+        if damage[2] > 0 && damage[3] > 0 {
+            let stride = canvas.image.stride() as u32;
+            let mut pixels = canvas.image.data()?;
+            frame.device.read(
+                frame.target,
+                &mut pixels,
+                stride,
+                &[damage.map(|n| n as u32)],
+            )?;
+        }
+    }
+    Ok(damage)
 }
 
 fn draw_toolbar(document: &Document, ctx: &Context, w: i32) -> crate::Result<()> {
@@ -149,6 +287,7 @@ pub fn content(document: &Document, ctx: &Context) -> crate::Result<()> {
         document.completed().iter().chain(document.active()),
         0,
         true,
+        None,
     )
     .map(|_| ())
 }
@@ -159,6 +298,7 @@ fn layer<'a>(
     strokes: impl Iterator<Item = &'a Stroke>,
     mut rendered: usize,
     paint_background: bool,
+    mut frame: Option<&mut InkFrame<'_>>,
 ) -> crate::Result<[f64; 4]> {
     let bounds = ctx.clip_extents()?;
     let mut damage = [bounds.2, bounds.3, bounds.0, bounds.1];
@@ -216,10 +356,19 @@ fn layer<'a>(
                 damage[1] = damage[1].min(top);
                 damage[2] = damage[2].max(right);
                 damage[3] = damage[3].max(bottom);
-                ctx.set_line_width(weight);
-                ctx.move_to(last.x, last.y);
-                ctx.line_to(point.x, point.y);
-                ctx.stroke()?;
+                if let Some(gpu) = &mut frame {
+                    gpu.segment(
+                        ctx.user_to_device(last.x, last.y),
+                        ctx.user_to_device(point.x, point.y),
+                        radius * document.scale,
+                        stroke.eraser,
+                    )?;
+                } else {
+                    ctx.set_line_width(weight);
+                    ctx.move_to(last.x, last.y);
+                    ctx.line_to(point.x, point.y);
+                    ctx.stroke()?;
+                }
             }
             last = point;
         }

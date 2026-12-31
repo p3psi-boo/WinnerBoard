@@ -9,6 +9,27 @@ let
   cfg = config.programs.winnerboard;
   inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) native shell;
   rdp = cfg.rdp;
+  renderNode = lib.types.strMatching "/dev/dri/renderD[0-9]+";
+  renderer = lib.mkOption {
+    type = lib.types.enum [
+      "auto"
+      "vulkan"
+      "gles"
+      "software"
+    ];
+    default = "auto";
+    description = "Compositor renderer for this session.";
+  };
+  gpu = lib.mkOption {
+    type = lib.types.nullOr renderNode;
+    default = null;
+    description = "DRM render node for this session's compositor.";
+  };
+  rdpDevices = lib.unique (
+    lib.optional (rdp.gpu != null) rdp.gpu
+    ++ lib.optional (renderNode.check rdp.encodeDevice) rdp.encodeDevice
+    ++ rdp.extraGpuDevices
+  );
   rdpLaunch = rdp.interactive && rdp.allowLaunch;
   # Include the headless backend's default 1024x640 primary output.
   rdpWidth = lib.foldl' (width: screen: width + screen.width) 1024 rdp.extraScreens;
@@ -32,6 +53,9 @@ let
       shellBundle
       clipboardClient
       tty
+      renderer
+      gpu
+      drmDevice
       cutouts
       powerClient
       allowPreviews
@@ -72,6 +96,12 @@ in
       '';
     };
     tty = lib.mkEnableOption "the DRM/TTY backend by default for winnerboard-session";
+    inherit renderer gpu;
+    drmDevice = lib.mkOption {
+      type = lib.types.nullOr (lib.types.strMatching "/dev/dri/card[0-9]+");
+      default = null;
+      description = "DRM display device for TTY sessions only.";
+    };
     cutouts = lib.mkOption {
       type = lib.types.listOf (
         lib.types.submodule {
@@ -147,10 +177,36 @@ in
     };
     rdp = {
       enable = lib.mkEnableOption "an isolated loopback-only headless IronRDP session";
-      avc = lib.mkEnableOption ''
-        explicit AVC420 encoding with VA-API when available and software encoding
-        otherwise. By default, the session uses compatible bitmap updates
-      '';
+      inherit renderer gpu;
+      avc = lib.mkEnableOption "AVC420 encoding instead of bitmap updates";
+      encoder = lib.mkOption {
+        type = lib.types.enum [
+          "auto"
+          "nvenc"
+          "vaapi"
+          "software"
+        ];
+        default = "auto";
+        description = "AVC encoder for the isolated RDP session.";
+      };
+      encodeDevice = lib.mkOption {
+        type = lib.types.nullOr (
+          lib.types.either renderNode (lib.types.strMatching "0*([0-9]{1,2}|1[0-9]{2}|2[0-4][0-9]|25[0-5])")
+        );
+        default = null;
+        description = "VA-API render node or NVENC ordinal (decimal string from 0 to 255).";
+      };
+      extraGpuDevices = lib.mkOption {
+        type = lib.types.listOf (
+          lib.types.either renderNode (lib.types.strMatching "/dev/nvidia([0-9]+|ctl|-uvm)")
+        );
+        default = [ ];
+        description = ''
+          Additional GPU nodes accessible to the entire isolated session. Selected
+          RDP render nodes are included automatically. List NVIDIA nodes explicitly;
+          an NVENC ordinal does not identify a device file.
+        '';
+      };
       interactive = lib.mkEnableOption ''
         binding the isolated headless session's dedicated Seat to each NLA-authenticated
         login with --rdp-session. Each login renews the configured input grants.
@@ -199,6 +255,22 @@ in
   };
   config = lib.mkIf cfg.enable {
     assertions = [
+      {
+        assertion = rdp.avc || rdp.encoder == "auto";
+        message = "programs.winnerboard.rdp.encoder requires AVC when not auto.";
+      }
+      {
+        assertion =
+          rdp.encodeDevice == null
+          || (
+            rdp.avc
+            && (
+              (rdp.encoder == "vaapi" && renderNode.check rdp.encodeDevice)
+              || (rdp.encoder == "nvenc" && !renderNode.check rdp.encodeDevice)
+            )
+          );
+        message = "programs.winnerboard.rdp.encodeDevice requires AVC and an explicit matching vaapi render node or nvenc ordinal.";
+      }
       {
         assertion = cfg.handwriting == null || (cfg.onScreenKeyboard && cfg.inputMethod == null);
         message = "programs.winnerboard.handwriting requires onScreenKeyboard without an external inputMethod.";
@@ -271,6 +343,11 @@ in
         UMask = "0077";
         PrivateTmp = true;
         PrivateDevices = true;
+        BindPaths = rdpDevices;
+        DeviceAllow = map (device: "${device} rw") rdpDevices;
+        SupplementaryGroups =
+          lib.optional (lib.any renderNode.check rdpDevices) "render"
+          ++ lib.optional (lib.any (lib.hasPrefix "/dev/nvidia") rdpDevices) "video";
         ProtectHome = true;
         ProtectSystem = "strict";
         NoNewPrivileges = true;
@@ -284,7 +361,11 @@ in
         ];
         ExecStart =
           "${pkgs.dbus}/bin/dbus-run-session --config-file=${pkgs.dbus}/share/dbus-1/session.conf -- ${native}/bin/winnerboard --headless --rdp --shell ${shell}/share/winnerboard/shell.pkb"
+          + lib.optionalString (rdp.renderer != "auto") " --renderer ${rdp.renderer}"
+          + lib.optionalString (rdp.gpu != null) " --gpu ${rdp.gpu}"
           + lib.optionalString rdp.avc " --rdp-avc"
+          + lib.optionalString (rdp.encoder != "auto") " --rdp-encoder ${rdp.encoder}"
+          + lib.optionalString (rdp.encodeDevice != null) " --rdp-encode-device ${rdp.encodeDevice}"
           + lib.optionalString rdp.interactive " --rdp-session"
           + lib.optionalString (rdp.extraScreens != [ ]) (
             lib.concatMapStrings (

@@ -88,6 +88,7 @@ impl ClientData for Client {}
 
 struct State {
     handle: DisplayHandle,
+    graphics: display::Graphics,
     compositor: CompositorState,
     buffers: buffers::Buffers,
     timing: timing::Timing,
@@ -221,6 +222,9 @@ fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let mut headless = false;
     let mut tty = false;
+    let mut renderer = None;
+    let mut gpu = None;
+    let mut drm_device = None;
     let mut bundle = None;
     let mut fallback = None;
     let mut size = None;
@@ -251,6 +255,8 @@ fn main() -> Result<()> {
     let mut rdp_audio = None;
     let mut rdp_clipboard = false;
     let mut rdp_avc = false;
+    let mut rdp_encoder = None;
+    let mut rdp_encode_device = None;
     let mut clients = Vec::new();
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -260,6 +266,29 @@ fn main() -> Result<()> {
         match arg.to_str() {
             Some("--headless") => headless = true,
             Some("--tty") => tty = true,
+            Some("--renderer") if renderer.is_none() => {
+                renderer = Some(value()?.to_str().ok_or("invalid renderer")?.parse()?);
+            }
+            Some("--gpu") if gpu.is_none() => {
+                let path = value()?;
+                if !winnerboard_graphics::device_path(
+                    path.to_str().unwrap_or_default(),
+                    "/dev/dri/renderD",
+                ) {
+                    return Err("expected --gpu /dev/dri/renderD<number>".into());
+                }
+                gpu = Some(PathBuf::from(path));
+            }
+            Some("--drm-device") if drm_device.is_none() => {
+                let path = value()?;
+                if !winnerboard_graphics::device_path(
+                    path.to_str().unwrap_or_default(),
+                    "/dev/dri/card",
+                ) {
+                    return Err("expected --drm-device /dev/dri/card<number>".into());
+                }
+                drm_device = Some(PathBuf::from(path));
+            }
             Some("--allow-launch") => launch = true,
             Some("--allow-documents") => allow_documents = true,
             Some("--allow-system") => allow_system = true,
@@ -303,6 +332,16 @@ fn main() -> Result<()> {
             }
             Some("--rdp-clipboard") => rdp_clipboard = true,
             Some("--rdp-avc") => rdp_avc = true,
+            Some("--rdp-encoder") if rdp_encoder.is_none() => {
+                rdp_encoder = Some(value()?.into_string().map_err(|_| "invalid encoder")?);
+            }
+            Some("--rdp-encode-device") if rdp_encode_device.is_none() => {
+                rdp_encode_device = Some(
+                    value()?
+                        .into_string()
+                        .map_err(|_| "invalid encode device")?,
+                );
+            }
             Some("--rdp-audio") => rdp_audio = Some(value()?),
             Some("--rdp-input") => {
                 rdp_input = Some(value()?.into_string().map_err(|_| "invalid input grants")?)
@@ -337,7 +376,7 @@ fn main() -> Result<()> {
             Some("--size") => size = Some(dimensions(value()?)?),
             Some("--help") => {
                 println!(
-                    "winnerboard [--metrics] [--tty [--power-client PROGRAM] | --headless [--size WIDTHxHEIGHT] [--output-manager PROGRAM]] [--extend WIDTHxHEIGHT] [--cutout X,Y,WIDTH,HEIGHT] [--scale PERCENT] [--rotate DEGREES] [--capture-client PROGRAM | --capture-output WB-N PROGRAM] [--rdp [--rdp-output WB-N[,...]] [--rdp-session] [--rdp-input keyboard,pointer,touch,pen,resize] [--rdp-avc] [--rdp-clipboard] [--rdp-audio NAME.monitor]] [--shell BUNDLE.pkb [--watch-shell] [--allow-launch] [--allow-previews] [--allow-annotations] [--allow-system] [--allow-documents] [--contacts FILE] [--hub-config FILE] [--components DIRECTORY] [--allow-network] [--agent-socket NAME --agent-permissions status,windows,desks,display,tasks,commands,selection] [--fallback-shell DEFAULT.pkb]] [--xwayland] [--input-method PROGRAM] [--on-screen-keyboard [--handwriting PROGRAM]] [--workspace-client PROGRAM] [--clipboard-client PROGRAM] [--locker PROGRAM]"
+                    "winnerboard [--metrics] [--renderer auto|vulkan|gles|software] [--gpu /dev/dri/renderD<number>] [--tty [--drm-device /dev/dri/card<number>] [--power-client PROGRAM] | --headless [--size WIDTHxHEIGHT] [--output-manager PROGRAM]] [--extend WIDTHxHEIGHT] [--cutout X,Y,WIDTH,HEIGHT] [--scale PERCENT] [--rotate DEGREES] [--capture-client PROGRAM | --capture-output WB-N PROGRAM] [--rdp [--rdp-output WB-N[,...]] [--rdp-session] [--rdp-input keyboard,pointer,touch,pen,resize] [--rdp-avc [--rdp-encoder auto|nvenc|vaapi|software] [--rdp-encode-device <ordinal|/dev/dri/renderD<number>>]] [--rdp-clipboard] [--rdp-audio NAME.monitor]] [--shell BUNDLE.pkb [--watch-shell] [--allow-launch] [--allow-previews] [--allow-annotations] [--allow-system] [--allow-documents] [--contacts FILE] [--hub-config FILE] [--components DIRECTORY] [--allow-network] [--agent-socket NAME --agent-permissions status,windows,desks,display,tasks,commands,selection] [--fallback-shell DEFAULT.pkb]] [--xwayland] [--input-method PROGRAM] [--on-screen-keyboard [--handwriting PROGRAM]] [--workspace-client PROGRAM] [--clipboard-client PROGRAM] [--locker PROGRAM]"
                 );
                 return Ok(());
             }
@@ -345,6 +384,10 @@ fn main() -> Result<()> {
         }
     }
 
+    if !tty && drm_device.is_some() {
+        return Err("--drm-device requires --tty".into());
+    }
+    let encoder = winnerboard_core::RdpEncoder::parse(rdp_avc, rdp_encoder, rdp_encode_device)?;
     if headless && tty {
         return Err("--tty and --headless are mutually exclusive".into());
     }
@@ -478,7 +521,18 @@ fn main() -> Result<()> {
             },
         )?;
     }
-    let (mut backend, output, kind) = Backend::init(&handle, &events, headless, tty)?;
+    let graphics = display::Graphics::new(winnerboard_graphics::Options {
+        renderer: renderer.unwrap_or_default(),
+        gpu,
+    });
+    let (mut backend, output, kind) = Backend::init(
+        &handle,
+        &events,
+        headless,
+        tty,
+        &graphics,
+        drm_device.as_deref(),
+    )?;
     #[cfg(feature = "tty")]
     devices::init(&handle);
     #[cfg(not(feature = "tty"))]
@@ -494,6 +548,7 @@ fn main() -> Result<()> {
     let socket = ListeningSocketSource::new_auto()?;
     let socket_name = socket.socket_name().to_owned();
     let mut state = State {
+        graphics,
         socket_name: socket_name.clone(),
         annotation: None,
         compositor: CompositorState::new::<State>(&handle),
@@ -595,6 +650,7 @@ fn main() -> Result<()> {
             }],
         )?;
     }
+    state.metrics.graphics = backend.diagnostics();
     if !cutouts.is_empty() {
         occlusion::install(&state.output, cutouts)?;
         state.wm.resize(&state.output, None);
@@ -704,7 +760,7 @@ fn main() -> Result<()> {
             rdp_input,
             rdp_audio,
             rdp_clipboard,
-            rdp_avc,
+            encoder,
         )?;
     }
     let watched = bundle.as_deref().filter(|_| watch_shell);
@@ -734,7 +790,11 @@ fn main() -> Result<()> {
             (shell.is_some() && state.wm.changed && !state.lock.active())
                 .then(|| outputs::frame_interval(&state.output, state.refresh_limit(true)))
         };
+        #[cfg(feature = "tty")]
+        let flip_deadline = backend.tty().and_then(tty::Tty::flip_deadline);
         for deadline in [
+            #[cfg(feature = "tty")]
+            flip_deadline,
             state.extra.deadline(),
             state.transitions.overview_deadline,
             state.frame_menu_deadline(),
@@ -754,6 +814,12 @@ fn main() -> Result<()> {
             timeout = Some(timeout.map_or(wait, |frame| frame.min(wait)));
         }
         events.dispatch(timeout, &mut state)?;
+        #[cfg(feature = "tty")]
+        if flip_deadline.is_some_and(|time| time <= Instant::now())
+            && let Some(tty) = backend.tty()
+        {
+            tty.recover_flips(&mut state)?;
+        }
         display.dispatch_clients(&mut state)?;
         state.release_timers();
         state.fire_frame_menu();

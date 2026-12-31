@@ -6,6 +6,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+winnerboard-graphics.workspace = true
 pangocairo.workspace = true
 winnerboard-core.workspace = true
 winnerboard-input.workspace = true

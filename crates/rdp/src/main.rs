@@ -1,6 +1,7 @@
 mod audio;
 mod capture;
 mod clipboard;
+mod dmabuf;
 mod ei;
 mod encoder;
 mod graphics;
@@ -19,17 +20,20 @@ use std::sync::{Arc, Mutex, atomic::Ordering};
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use graphics::{Pipeline, Signals, Status};
 use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
+use ironrdp_egfx::pdu::Avc420Region;
 use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
+use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_server::{
     BitmapUpdate, ConnectionHandler, Credentials, DesktopSize, DisplayContext, DisplayUpdate,
-    RdpServer, RdpServerDisplay, RdpServerDisplayUpdates, ServerError, ServerErrorExt, ServerEvent,
-    ServerResult, autodetect::AutoDetectHandles,
+    PixelFormat, RdpServer, RdpServerDisplay, RdpServerDisplayUpdates, ServerError, ServerErrorExt,
+    ServerEvent, ServerResult, autodetect::AutoDetectHandles,
 };
 use tokio::sync::{oneshot, watch};
-use tokio::time::{Duration, Instant, sleep_until, timeout_at};
+use tokio::time::{Duration, Instant, sleep_until, timeout, timeout_at};
 use tokio_rustls::rustls::{
     ServerConfig,
     crypto::aws_lc_rs,
@@ -38,10 +42,48 @@ use tokio_rustls::rustls::{
 use winnerboard_core::{RemoteInput, rdp_desktop_size};
 use x509_cert::{Certificate, der::Decode};
 
+// libswscale may read a SIMD vector past the last BGRX pixel.
+const INPUT_PADDING: usize = 64;
+
+fn bgrx(width: u16, height: u16, data: Bytes) -> BitmapUpdate {
+    BitmapUpdate {
+        x: 0,
+        y: 0,
+        width: width.try_into().unwrap(),
+        height: height.try_into().unwrap(),
+        format: PixelFormat::BgrX32,
+        stride: (usize::from(width) * 4).try_into().unwrap(),
+        data,
+    }
+}
+
 #[derive(Clone)]
 struct DesktopFrame {
-    bitmap: BitmapUpdate,
+    pixels: Pixels,
     monitors: Vec<[u16; 2]>,
+    damage: Option<(u64, ExclusiveRectangle)>,
+}
+
+#[derive(Clone)]
+enum Pixels {
+    Bitmap(BitmapUpdate),
+    Dma(Arc<dmabuf::Frame>),
+}
+
+impl Pixels {
+    fn size(&self) -> DesktopSize {
+        match self {
+            Self::Bitmap(bitmap) => desktop_size(bitmap),
+            Self::Dma(frame) => frame.size,
+        }
+    }
+
+    fn bitmap(&self) -> Option<&BitmapUpdate> {
+        match self {
+            Self::Bitmap(bitmap) => Some(bitmap),
+            Self::Dma(_) => None,
+        }
+    }
 }
 
 fn desktop_size(frame: &BitmapUpdate) -> DesktopSize {
@@ -78,6 +120,7 @@ fn monitor_layout(dimensions: &[[u16; 2]]) -> Vec<Monitor> {
 
 #[derive(Clone)]
 struct Display {
+    backends: Vec<encoder::Backend>,
     signals: Arc<Signals>,
     input: Option<input::Handler>,
     portal: bool,
@@ -94,8 +137,7 @@ impl ConnectionHandler for Display {
         let mut monitors = info.client_monitors.clone();
         monitors.sort_by_key(|monitor| monitor.left);
         // Without GCC monitor data only a single tiled desktop can be advertised.
-        *layout.accepted.lock().unwrap() = (info.client_desktop_size
-            == desktop_size(&frame.bitmap)
+        *layout.accepted.lock().unwrap() = (info.client_desktop_size == frame.pixels.size()
             && (monitors.is_empty() || monitors == monitor_layout(&frame.monitors)))
         .then_some(monitors);
     }
@@ -189,14 +231,12 @@ impl RdpServerDisplay for Display {
     async fn size(&mut self) -> DesktopSize {
         // Keep the advertised size stable throughout activation.
         *self.negotiated.lock().unwrap().get_or_insert_with(|| {
-            desktop_size(
-                &self
-                    .frames
-                    .borrow()
-                    .as_ref()
-                    .expect("capture started")
-                    .bitmap,
-            )
+            self.frames
+                .borrow()
+                .as_ref()
+                .expect("capture started")
+                .pixels
+                .size()
         })
     }
 
@@ -222,7 +262,7 @@ impl RdpServerDisplay for Display {
                 .unwrap()
                 .clone()
                 .filter(|accepted| {
-                    size == desktop_size(&current.bitmap)
+                    size == current.pixels.size()
                         && (accepted.is_empty() || *accepted == monitor_layout(&current.monitors))
                 })
                 .ok_or_else(|| {
@@ -243,25 +283,29 @@ impl RdpServerDisplay for Display {
             input: self.input.clone(),
             resize: None,
             confirm: None,
-            encoder: Some(encoder::Encoder::default()),
+            encoder: (!self.backends.is_empty())
+                .then(|| encoder::Encoder::new(self.backends.clone())),
             signals: self.signals.clone(),
             measure_at: Instant::now(),
             frames,
             negotiated: self.negotiated.clone(),
             delivered: None,
+            sequence: 0,
             pending: None,
             next_frame: Instant::now(),
+            wire_free: Instant::now(),
+            target_kbps: 0,
         }))
     }
 }
 
 enum Transfer {
     Bitmap(BitmapUpdate),
-    Video(Option<Vec<u8>>),
+    Video(Option<encoder::Packet>),
 }
 
 struct Prepared {
-    frame: BitmapUpdate,
+    frame: Pixels,
     transfer: Option<Transfer>,
     encoder: Option<encoder::Encoder>,
 }
@@ -279,26 +323,41 @@ struct Updates {
     frames: watch::Receiver<Option<DesktopFrame>>,
     negotiated: Arc<Mutex<Option<DesktopSize>>>,
     delivered: Option<BitmapUpdate>,
-    pending: Option<BoxFuture<'static, ServerResult<Prepared>>>,
+    sequence: u64,
+    pending: Option<BoxFuture<'static, Prepared>>,
     next_frame: Instant,
+    wire_free: Instant,
+    target_kbps: u32,
 }
 
-fn changed_region(previous: &BitmapUpdate, frame: &BitmapUpdate) -> Option<BitmapUpdate> {
-    // IronRDP diffs and RemoteFX tiles start at the update origin, not the desktop origin.
+fn changed_region(
+    previous: &BitmapUpdate,
+    frame: &BitmapUpdate,
+    damage: Option<ExclusiveRectangle>,
+) -> Option<BitmapUpdate> {
     const TILE: usize = 64;
     let width = usize::from(frame.width.get());
     let height = usize::from(frame.height.get());
-    let (mut left, mut right) = (width, 0);
+    let (x0, y0, x1, y1) = damage.map_or((0, 0, width, height), |r| {
+        (
+            usize::from(r.left),
+            usize::from(r.top),
+            usize::from(r.right),
+            usize::from(r.bottom),
+        )
+    });
+    let (mut left, mut right) = (x1 - x0, 0);
     let (mut top, mut bottom) = (height, 0);
     let rows = frame.data.chunks(frame.stride.get());
     let old_rows = previous.data.chunks(previous.stride.get());
-    for (y, (row, old)) in rows.zip(old_rows).enumerate() {
+    for (y, (row, old)) in rows.zip(old_rows).enumerate().take(y1).skip(y0) {
+        let row = &row[x0 * 4..x1 * 4];
+        let old = &old[x0 * 4..x1 * 4];
         if row == old {
             continue;
         }
         top = top.min(y);
         bottom = y + 1;
-        // Both capture paths publish packed BgrX32. Only expand the existing bounds.
         let row = row.as_chunks::<4>().0;
         let old = old.as_chunks::<4>().0;
         if row[..left] != old[..left] {
@@ -311,9 +370,11 @@ fn changed_region(previous: &BitmapUpdate, frame: &BitmapUpdate) -> Option<Bitma
     if bottom == 0 {
         return None;
     }
+    left = (left + x0).min(width.saturating_sub(16));
+    top = top.min(height.saturating_sub(16));
     left -= left % TILE;
     top -= top % TILE;
-    right = right.next_multiple_of(TILE).min(width);
+    right = (right + x0).next_multiple_of(TILE).min(width);
     bottom = bottom.next_multiple_of(TILE).min(height);
     frame.sub(
         left as u16,
@@ -324,9 +385,8 @@ fn changed_region(previous: &BitmapUpdate, frame: &BitmapUpdate) -> Option<Bitma
 }
 
 impl Updates {
-    fn pace(&mut self) -> u32 {
+    fn pace(&mut self, video: bool) -> u32 {
         let now = Instant::now();
-        // Advance IronRDP's per-connection measurements only when the desktop changes.
         if now >= self.measure_at {
             let _ = self
                 .signals
@@ -336,17 +396,30 @@ impl Updates {
                 .send(ServerEvent::AutoDetectRttRequest);
             self.measure_at = now + Duration::from_secs(2);
         }
-        let bandwidth = self.network.bandwidth.load(Ordering::Relaxed);
+        let bandwidth = self.network.bandwidth.load(Ordering::Relaxed).max(1);
         let rtt = self.network.rtt.load(Ordering::Relaxed);
-        let (fps, kbps) = if bandwidth < 1500 || (250..u32::MAX).contains(&rtt) {
-            (10, 1000)
-        } else if bandwidth < 4500 || (100..u32::MAX).contains(&rtt) {
-            (20, 3000)
+        let (ack, mut queued) = self.pipeline.feedback(bandwidth.min(20_000));
+        // Frame ACKs reflect delivery and decoding. A probe can be two seconds old.
+        let latency = if rtt == u32::MAX || self.signals.frame_ack.load(Ordering::Acquire) != 0 {
+            ack
         } else {
-            (30, 8000)
+            queued =
+                queued.max(rtt.saturating_sub(self.network.baseline_rtt.load(Ordering::Relaxed)));
+            rtt
         };
-        self.next_frame = now + Duration::from_nanos(1_000_000_000_u64.div_ceil(fps));
-        kbps
+        let (fps, kbps) = if bandwidth < 1500 || latency >= 250 || queued >= 120 {
+            (10, 1000)
+        } else if bandwidth < 4500 || latency >= 100 || queued >= 65 {
+            (20, 3000)
+        } else if !video || bandwidth < 10_000 || latency >= 50 || queued >= 25 {
+            (30, 8000)
+        } else {
+            (encoder::MAX_FPS, encoder::MAX_KBPS)
+        };
+        let period = Duration::from_secs(1) / fps;
+        self.next_frame = self.next_frame.max(now - period / 4) + period;
+        self.target_kbps = kbps.min((bandwidth - bandwidth / 5).max(64));
+        self.target_kbps * encoder::MAX_FPS / fps
     }
 }
 
@@ -372,40 +445,54 @@ impl RdpServerDisplayUpdates for Updates {
             }
             // IronRDP cancels this future for input. Keep exactly one comparison or encode alive.
             if let Some(pending) = &mut self.pending {
-                let result = pending.await;
-                self.pending = None;
                 let Prepared {
                     frame,
                     transfer,
                     encoder,
-                } = result?;
+                } = pending.await;
+                self.pending = None;
                 self.encoder = encoder;
                 let Some(transfer) = transfer else {
-                    self.delivered = Some(frame);
+                    self.delivered = frame.bitmap().cloned();
                     continue;
                 };
-                let size = desktop_size(&frame);
+                let size = frame.size();
                 match transfer {
-                    Transfer::Bitmap(region) => {
+                    Transfer::Bitmap(mut region) => {
                         if self.pipeline.status() != Status::Bitmap {
                             self.signals.redraw.notify_one();
                             continue;
                         }
-                        self.delivered = Some(frame);
+                        self.delivered = frame.bitmap().cloned();
+                        region.data.truncate(
+                            usize::from(region.height.get() - 1) * region.stride.get()
+                                + usize::from(region.width.get()) * 4,
+                        );
                         return Ok(Some(DisplayUpdate::Bitmap(region)));
                     }
                     Transfer::Video(packet) => {
                         let Some(id) = self.pipeline.send(
                             &frame,
-                            packet.as_deref(),
+                            packet.as_ref(),
                             self.signals.sender.get().unwrap(),
                         ) else {
                             return Ok(None);
                         };
+                        if let Some(packet) = packet {
+                            let now = Instant::now();
+                            let cost = Duration::from_micros(
+                                packet.data.len() as u64 * 8000 / u64::from(self.target_kbps),
+                            );
+                            self.wire_free = (self.wire_free.max(now) + cost)
+                                .min(now + Duration::from_millis(250));
+                            self.next_frame = self
+                                .next_frame
+                                .max(self.wire_free - Duration::from_millis(50));
+                        }
                         if self.resize.take().is_some() {
                             self.confirm = Some((id, Instant::now() + Duration::from_secs(5)));
                         }
-                        self.delivered = Some(frame);
+                        self.delivered = frame.bitmap().cloned();
                         let mut negotiated = self.negotiated.lock().unwrap();
                         if self.confirm.is_some() || *negotiated != Some(size) {
                             *negotiated = Some(size);
@@ -443,19 +530,23 @@ impl RdpServerDisplayUpdates for Updates {
             } else {
                 tokio::select! {
                     biased;
-                    _ = self.signals.redraw.notified() => self.delivered = None,
+                    _ = self.signals.redraw.notified() => {
+                        self.delivered = None;
+                        self.sequence = 0;
+                    }
                     result = self.frames.changed() => if result.is_err() { return Ok(None); },
                 }
                 self.frames.borrow_and_update().clone()
             };
             let Some(DesktopFrame {
-                bitmap: frame,
+                pixels,
                 monitors,
+                damage,
             }) = captured
             else {
                 return Ok(None);
             };
-            let size = desktop_size(&frame);
+            let size = pixels.size();
             let video = self.pipeline.status() == Status::Ready;
             if self.monitors != monitors {
                 if !video || self.resize.is_none() {
@@ -464,7 +555,9 @@ impl RdpServerDisplayUpdates for Updates {
                 self.pipeline.set_monitors(monitor_layout(&monitors));
                 self.monitors = monitors;
                 self.delivered = None;
-                self.encoder = Some(encoder::Encoder::default());
+                if let Some(encoder) = &mut self.encoder {
+                    encoder.reset();
+                }
             }
             if !video {
                 let mut negotiated = self.negotiated.lock().unwrap();
@@ -475,32 +568,99 @@ impl RdpServerDisplayUpdates for Updates {
                     return Ok(Some(DisplayUpdate::Resize(size)));
                 }
             }
-            let kbps = self.pace();
+            let kbps = self.pace(video && self.encoder.is_some());
+            let damage = damage.and_then(|(sequence, rect)| {
+                let consecutive = self.sequence.wrapping_add(1) == sequence;
+                self.sequence = sequence;
+                consecutive.then_some(rect)
+            });
             let previous = self
                 .delivered
                 .take()
                 .filter(|old| desktop_size(old) == size);
             let mut encoder = self.encoder.take();
             self.pending = Some(Box::pin(async move {
-                let (frame, region) = if let Some(previous) = previous {
-                    tokio::task::spawn_blocking(move || {
-                        let region = if video {
-                            (frame.data != previous.data).then(|| frame.clone())
-                        } else {
-                            changed_region(&previous, &frame)
-                        };
-                        (frame, region)
-                    })
-                    .await
-                    .map_err(|e| ServerError::custom("frame comparison", e))?
-                } else {
-                    (frame.clone(), Some(frame))
+                let frame = match pixels {
+                    Pixels::Bitmap(bitmap) => bitmap,
+                    Pixels::Dma(ref slot) => {
+                        if !slot.enabled() {
+                            return Prepared {
+                                frame: pixels,
+                                transfer: None,
+                                encoder,
+                            };
+                        }
+                        if video && let Some(codec) = encoder.as_mut() {
+                            let region = damage.as_ref().map_or_else(
+                                || Avc420Region::full_frame(size.width, size.height, 22),
+                                |r| {
+                                    Avc420Region::new(
+                                        r.left & !15,
+                                        r.top & !15,
+                                        r.right.next_multiple_of(16).min(size.width),
+                                        r.bottom.next_multiple_of(16).min(size.height),
+                                        22,
+                                        100,
+                                    )
+                                },
+                            );
+                            let packet = codec.encode(&pixels, kbps, region).await.ok();
+                            if packet.is_none() {
+                                slot.disable();
+                            }
+                            return Prepared {
+                                frame: pixels,
+                                transfer: packet.map(|packet| Transfer::Video(Some(packet))),
+                                encoder,
+                            };
+                        }
+                        let read = slot.clone();
+                        let download = tokio::task::spawn_blocking(move || read.download());
+                        match timeout(Duration::from_secs(2), download).await {
+                            Ok(Ok(Ok(bitmap))) => bitmap,
+                            failure => {
+                                eprintln!("RDP DMA-BUF readback failed: {failure:?}");
+                                slot.disable();
+                                return Prepared {
+                                    frame: pixels,
+                                    transfer: None,
+                                    encoder,
+                                };
+                            }
+                        }
+                    }
                 };
+                let region = if let Some(previous) = previous {
+                    let current = frame.clone();
+                    tokio::task::spawn_blocking(move || changed_region(&previous, &current, damage))
+                        .await
+                        .unwrap_or_else(|error| {
+                            eprintln!("RDP frame comparison failed: {error}");
+                            Some(frame.clone())
+                        })
+                } else {
+                    Some(frame.clone())
+                };
+                let frame = Pixels::Bitmap(frame);
                 let transfer = match region {
                     None => None,
-                    Some(_) if video => {
+                    Some(region) if video => {
                         let packet = if let Some(codec) = encoder.as_mut() {
-                            codec.encode(&frame, kbps).await.ok()
+                            codec
+                                .encode(
+                                    &frame,
+                                    kbps,
+                                    Avc420Region::new(
+                                        region.x,
+                                        region.y,
+                                        region.x + region.width.get(),
+                                        region.y + region.height.get(),
+                                        22,
+                                        100,
+                                    ),
+                                )
+                                .await
+                                .ok()
                         } else {
                             None
                         };
@@ -511,11 +671,11 @@ impl RdpServerDisplayUpdates for Updates {
                     }
                     Some(region) => Some(Transfer::Bitmap(region)),
                 };
-                Ok(Prepared {
+                Prepared {
                     frame,
                     transfer,
                     encoder,
-                })
+                }
             }));
         }
     }
@@ -536,18 +696,28 @@ async fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let mut portal = false;
     let mut avc = false;
+    let mut encoder = None;
+    let mut device = None;
     let mut virtual_output = false;
     let mut portal_grants = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--help" => {
                 println!(
-                    "winnerboard-rdp --portal [--avc] [--virtual] [--input keyboard,pointer,touch]"
+                    "winnerboard-rdp --portal [--avc [--encoder auto|nvenc|vaapi|software] [--encode-device <ordinal|/dev/dri/renderD<number>>]] [--virtual] [--input keyboard,pointer,touch]"
                 );
                 return Ok(());
             }
             "--portal" => portal = true,
             "--avc" => avc = true,
+            "--encoder" => {
+                ensure!(encoder.is_none(), "duplicate --encoder");
+                encoder = Some(args.next().context("missing encoder")?);
+            }
+            "--encode-device" => {
+                ensure!(device.is_none(), "duplicate --encode-device");
+                device = Some(args.next().context("missing encode device")?);
+            }
             "--virtual" => virtual_output = true,
             "--input" => {
                 let grants = args.next().context("missing input permissions")?;
@@ -562,6 +732,10 @@ async fn main() -> Result<()> {
             _ => anyhow::bail!("unexpected argument"),
         }
     }
+    let backends = winnerboard_core::RdpEncoder::parse(avc, encoder, device)
+        .map_err(anyhow::Error::msg)?
+        .map(encoder::backends)
+        .unwrap_or_default();
     ensure!(
         portal || (!virtual_output && portal_grants.is_none()),
         "expected --portal"
@@ -663,6 +837,13 @@ async fn main() -> Result<()> {
     };
     let rdpei = input.as_ref().and_then(input::Handler::rdpei_factory);
     let (tx, mut frames) = watch::channel(None);
+    let vaapi = backends
+        .iter()
+        .filter_map(|backend| match backend {
+            encoder::Backend::Vaapi(device) => Some(device.clone()),
+            _ => None,
+        })
+        .collect();
     let source = async move {
         if portal {
             return portal::run(virtual_output, portal_input, tx).await;
@@ -670,7 +851,7 @@ async fn main() -> Result<()> {
         let (done, stopped) = oneshot::channel();
         std::thread::spawn(move || {
             let _ = done.send(
-                capture::run(tx, monitors, resizable)
+                capture::run(tx, monitors, resizable, vaapi)
                     .map_err(|error| anyhow::Error::msg(error.to_string())),
             );
         });
@@ -687,6 +868,7 @@ async fn main() -> Result<()> {
     }
     let signals = Arc::new(Signals::default());
     let display = Display {
+        backends,
         signals: signals.clone(),
         input: input.clone(),
         portal,

@@ -9,15 +9,15 @@ use std::{
 
 use ironrdp_egfx::{
     pdu::{
-        Avc420Region, CapabilitiesAdvertisePdu, CapabilitiesV10Flags, CapabilitiesV81Flags,
+        CapabilitiesAdvertisePdu, CapabilitiesV10Flags, CapabilitiesV81Flags,
         CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet,
     },
     server::{GraphicsPipelineHandler, GraphicsPipelineServer},
 };
 use ironrdp_pdu::gcc::Monitor;
 use ironrdp_server::{
-    BitmapUpdate, DesktopSize, EgfxServerMessage, GfxContext, GfxServerFactory, GfxServerHandle,
-    ServerEvent, ServerEventSender,
+    DesktopSize, EgfxServerMessage, GfxContext, GfxServerFactory, GfxServerHandle, ServerEvent,
+    ServerEventSender,
 };
 use ironrdp_svc::ChannelFlags;
 use tokio::sync::{Notify, mpsc::UnboundedSender, oneshot};
@@ -151,17 +151,37 @@ impl Pipeline {
         self.surface = None;
     }
 
+    pub(crate) fn feedback(&self, kbps: u32) -> (u32, u32) {
+        let Some(server) = self.handle.as_ref().and_then(|handle| handle.lock().ok()) else {
+            return (0, 0);
+        };
+        let depth = server.client_queue_depth();
+        let queue_ms = if depth == u32::MAX {
+            0
+        } else {
+            depth.saturating_mul(8) / kbps
+        };
+        let Some(qoe) = server.qoe_snapshot() else {
+            return (0, queue_ms);
+        };
+        let ack_ms = qoe.avg_rtt_ms as u32;
+        (
+            ack_ms,
+            queue_ms.max(ack_ms.saturating_sub(qoe.min_rtt_ms as u32)),
+        )
+    }
+
     pub(crate) fn send(
         &mut self,
-        frame: &BitmapUpdate,
-        h264: Option<&[u8]>,
+        frame: &crate::Pixels,
+        h264: Option<&crate::encoder::Packet>,
         sender: &UnboundedSender<ServerEvent>,
     ) -> Option<u32> {
         let mut server = self.handle.as_ref()?.lock().ok()?;
         if self.state(&server) != Status::Ready {
             return None;
         }
-        let DesktopSize { width, height } = crate::desktop_size(frame);
+        let DesktopSize { width, height } = frame.size();
         self.surface = self.surface.filter(|&id| server.get_surface(id).is_some());
         if self.surface.is_none() && !self.monitors.is_empty() {
             server.resize_with_monitors(width, height, self.monitors.clone());
@@ -185,12 +205,22 @@ impl Pipeline {
         let timestamp = self.started.elapsed().as_millis() as u32;
         // CapsConfirm is irreversible. If both encoders fail, stay on the negotiated channel.
         let frame_id = if let Some(packet) = h264 {
-            let region = Avc420Region::full_frame(width, height, 22);
             server
-                .try_send_avc420_frame(surface, packet, &[region], timestamp)
+                .try_send_avc420_frame(
+                    surface,
+                    &packet.data,
+                    std::slice::from_ref(&packet.region),
+                    timestamp,
+                )
                 .ok()?
         } else {
-            server.send_uncompressed_frame(surface, &frame.data, width, height, timestamp)?
+            server.send_uncompressed_frame(
+                surface,
+                &frame.bitmap()?.data[..usize::from(width) * usize::from(height) * 4],
+                width,
+                height,
+                timestamp,
+            )?
         };
         if !flush(&mut server, sender) {
             return None;

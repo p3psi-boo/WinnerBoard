@@ -47,6 +47,7 @@ impl Input {
         Self {
             socket,
             device: LoginDevice {
+                id: "rdp-session",
                 keyboard: granted("keyboard"),
                 pointer: granted("pointer"),
                 touch: granted("touch"),
@@ -106,11 +107,7 @@ impl Input {
         let mut event_data = Packet {
             device: self.device,
             time,
-            code: 0,
-            pressed: false,
-            count: 0,
-            position: Point::default(),
-            scroll: (0, 0),
+            ..Default::default()
         };
         let input = match event {
             RemoteInput::Key { code, pressed }
@@ -148,7 +145,7 @@ impl Input {
             RemoteInput::Scroll { x, y }
                 if self.device.pointer && self.positioned && (x != 0 || y != 0) =>
             {
-                event_data.scroll = (x, y);
+                event_data.scroll = [x, y].map(|v| (v != 0).then_some(f64::from(v)));
                 InputEvent::PointerAxis { event: event_data }
             }
             RemoteInput::Touch { id, x, y, down } if self.device.touch && id <= i32::MAX as u32 => {
@@ -221,16 +218,17 @@ fn transition(held: &mut HashSet<u32>, code: u32, pressed: bool) -> bool {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct LoginDevice {
-    keyboard: bool,
-    pointer: bool,
-    touch: bool,
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) struct LoginDevice {
+    pub(crate) id: &'static str,
+    pub(crate) keyboard: bool,
+    pub(crate) pointer: bool,
+    pub(crate) touch: bool,
 }
 
 impl Device for LoginDevice {
     fn id(&self) -> String {
-        "rdp-session".into()
+        self.id.into()
     }
     fn name(&self) -> String {
         self.id()
@@ -279,14 +277,16 @@ impl InputBackend for LoginDevice {
     type SpecialEvent = UnusedEvent;
 }
 
-struct Packet {
-    device: LoginDevice,
-    time: u32,
-    code: u32,
-    pressed: bool,
-    count: u32,
-    position: Point<f64, Physical>,
-    scroll: (i32, i32),
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Packet {
+    pub(crate) device: LoginDevice,
+    pub(crate) time: u32,
+    pub(crate) code: u32,
+    pub(crate) pressed: bool,
+    pub(crate) count: u32,
+    pub(crate) position: Point<f64, Physical>,
+    pub(crate) scroll: [Option<f64>; 2],
+    pub(crate) continuous: bool,
 }
 
 impl Event<LoginDevice> for Packet {
@@ -329,20 +329,20 @@ impl PointerButtonEvent<LoginDevice> for Packet {
 
 impl PointerAxisEvent<LoginDevice> for Packet {
     fn source(&self) -> AxisSource {
-        AxisSource::Wheel
+        if self.continuous {
+            AxisSource::Continuous
+        } else {
+            AxisSource::Wheel
+        }
     }
     fn relative_direction(&self, _: Axis) -> AxisRelativeDirection {
         AxisRelativeDirection::Identical
     }
-    fn amount(&self, _: Axis) -> Option<f64> {
-        None
+    fn amount(&self, axis: Axis) -> Option<f64> {
+        self.scroll[usize::from(axis == Axis::Vertical)].filter(|_| self.continuous)
     }
     fn amount_v120(&self, axis: Axis) -> Option<f64> {
-        let value = match axis {
-            Axis::Horizontal => self.scroll.0,
-            Axis::Vertical => self.scroll.1,
-        };
-        (value != 0).then_some(f64::from(value))
+        self.scroll[usize::from(axis == Axis::Vertical)].filter(|_| !self.continuous)
     }
 }
 

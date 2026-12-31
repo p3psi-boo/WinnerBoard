@@ -51,6 +51,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 struct App {
     document: Document,
+    gpu: Option<paint::Gpu>,
     tablet: Tablet,
     registry: RegistryState,
     seats: SeatState,
@@ -158,6 +159,11 @@ fn main() -> Result<()> {
         tablet.attach(&seat, &qh);
     }
     let mut app = App {
+        gpu: if dimensions.is_none() {
+            paint::Gpu::new()
+        } else {
+            None
+        },
         document,
         tablet,
         seats,
@@ -199,7 +205,7 @@ fn main() -> Result<()> {
 impl App {
     fn draw(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
         let (w, h) = (self.width, self.height);
-        let (image, damage) = paint::draw(&mut self.document, w, h)?;
+        let (image, damage) = paint::draw(&mut self.document, &mut self.gpu, w, h)?;
         self.dirty = false;
         if damage[2] <= 0 || damage[3] <= 0 {
             return Ok(());

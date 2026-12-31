@@ -1,5 +1,6 @@
 use crate::{Role, State};
 use smithay::{
+    backend::allocator::{Buffer, Fourcc},
     output::Output,
     reexports::{
         rustix::time::{ClockId, clock_gettime},
@@ -34,11 +35,16 @@ use smithay::{
             protocol::{wl_buffer::WlBuffer, wl_output::Transform as WlTransform, wl_shm::Format},
         },
     },
-    utils::{Physical, Size, Transform},
-    wayland::{foreign_toplevel_list::ForeignToplevelHandle, shm::with_buffer_contents_mut},
+    utils::{Physical, Rectangle, Size, Transform},
+    wayland::{
+        dmabuf::get_dmabuf, foreign_toplevel_list::ForeignToplevelHandle,
+        shm::with_buffer_contents_mut,
+    },
 };
 use std::sync::OnceLock;
-use winnerboard_core::{DisplayId, PREVIEW_SIZE, Page, WindowId};
+use winnerboard_core::{DisplayId, DisplayKind, PREVIEW_SIZE, Page, WindowId};
+
+type Rect = Rectangle<i32, Physical>;
 
 pub struct Capture {
     streams: Vec<Stream>,
@@ -59,14 +65,16 @@ struct Stream {
     extra: Option<Output>,
     preview: Option<(WindowId, ForeignToplevelHandle)>,
     session: Session,
+    node: Option<u64>,
     stopped: bool,
-    dirty: bool,
+    damage: Option<Rect>,
     frame: Option<Request>,
 }
 
 struct Request {
     frame: Frame,
     buffer: Option<WlBuffer>,
+    repair: Option<Rect>,
     submitted: bool,
 }
 
@@ -74,12 +82,17 @@ impl Stream {
     fn constraints(&self, size: Size<i32, Physical>) {
         self.session.buffer_size(size.w as u32, size.h as u32);
         self.session.shm_format(Format::Xrgb8888);
+        if let Some(node) = self.node {
+            self.session.dmabuf_device(node.to_ne_bytes().to_vec());
+            self.session
+                .dmabuf_format(Fourcc::Xrgb8888 as u32, 0u64.to_ne_bytes().to_vec());
+        }
         self.session.done();
     }
 
     fn wants_frame(&self) -> bool {
         !self.stopped
-            && self.dirty
+            && self.damage.is_some()
             && self
                 .frame
                 .as_ref()
@@ -102,6 +115,26 @@ impl Stream {
     fn pending(&mut self) -> Option<(&Frame, WlBuffer)> {
         let request = self.frame.as_mut().filter(|r| r.submitted)?;
         Some((&request.frame, request.buffer.take()?))
+    }
+
+    fn ready(&mut self, size: Size<i32, Physical>, transformed: bool) {
+        let frame = &self.frame.as_ref().unwrap().frame;
+        let full = Rect::from_size(size);
+        let damage = self
+            .damage
+            .take()
+            .filter(|_| !transformed)
+            .and_then(|d| d.intersection(full))
+            .unwrap_or(full);
+        let now = clock_gettime(ClockId::Monotonic);
+        frame.transform(WlTransform::Normal);
+        frame.damage(damage.loc.x, damage.loc.y, damage.size.w, damage.size.h);
+        frame.presentation_time(
+            (now.tv_sec >> 32) as u32,
+            now.tv_sec as u32,
+            now.tv_nsec as u32,
+        );
+        frame.ready();
     }
 }
 
@@ -134,13 +167,15 @@ impl Capture {
         size: Option<Size<i32, Physical>>,
         extra: Option<Output>,
         preview: Option<(WindowId, ForeignToplevelHandle)>,
+        node: Option<u64>,
     ) {
         let stream = Stream {
             extra,
             preview,
             session,
+            node,
             stopped: size.is_none(),
-            dirty: true,
+            damage: size.map(Rect::from_size),
             frame: None,
         };
         if let Some(size) = size {
@@ -218,7 +253,10 @@ impl Capture {
                 stream.stop();
                 continue;
             }
-            stream.dirty = true;
+            stream.damage = Some(Rect::from_size(transform.transform_size(size)));
+            if transform != Transform::Normal {
+                stream.node = None;
+            }
             if stream.session.is_alive() {
                 stream.constraints(transform.transform_size(size));
             }
@@ -228,25 +266,98 @@ impl Capture {
         }
     }
 
-    pub fn wants_frame(&mut self, damaged: bool) -> bool {
-        self.wants_target(None, damaged)
+    pub fn wants_frame(&mut self, damage: Option<&[Rect]>) -> bool {
+        self.wants_target(None, damage)
     }
 
-    pub fn wants_frame_for(&mut self, output: &Output, damaged: bool) -> bool {
-        self.wants_target(Some(output), damaged)
+    pub fn wants_frame_for(&mut self, output: &Output, damage: Option<&[Rect]>) -> bool {
+        self.wants_target(Some(output), damage)
     }
 
-    fn wants_target(&mut self, extra: Option<&Output>, damaged: bool) -> bool {
+    fn wants_target(&mut self, extra: Option<&Output>, damage: Option<&[Rect]>) -> bool {
         let mut wanted = false;
+        let damage = damage
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .reduce(Rect::merge);
         for stream in self
             .streams
             .iter_mut()
-            .filter(|s| s.preview.is_none() && s.extra.as_ref() == extra)
+            .filter(|s| !s.stopped && s.preview.is_none() && s.extra.as_ref() == extra)
         {
-            stream.dirty |= damaged;
+            if let Some(rect) = damage {
+                stream.damage = Some(stream.damage.map_or(rect, |old| old.merge(rect)));
+            }
             wanted |= stream.wants_frame();
         }
         wanted
+    }
+
+    pub fn copy_region(&self, extra: Option<&Output>, size: Size<i32, Physical>) -> Rect {
+        let full = Rect::from_size(size);
+        self.streams
+            .iter()
+            .filter(|s| s.wants_frame() && s.extra.as_ref() == extra && s.preview.is_none())
+            .flat_map(|s| {
+                s.damage
+                    .into_iter()
+                    .chain(s.frame.as_ref().and_then(|r| r.repair))
+            })
+            .filter_map(|rect| rect.intersection(full))
+            .reduce(Rect::merge)
+            .unwrap_or(full)
+    }
+
+    pub fn present_dma(
+        &mut self,
+        buffers: &crate::buffers::Buffers,
+        image: Option<&winnerboard_graphics::Image>,
+    ) -> bool {
+        let mut needs_pixels = false;
+        for stream in self
+            .streams
+            .iter_mut()
+            .filter(|s| s.wants_frame() && s.extra.is_none() && s.preview.is_none())
+        {
+            let buffer = stream
+                .frame
+                .as_ref()
+                .and_then(|r| r.buffer.as_ref())
+                .unwrap();
+            if get_dmabuf(buffer).is_err() {
+                needs_pixels = true;
+                continue;
+            }
+            let (frame, buffer) = stream.pending().unwrap();
+            if buffer.is_alive()
+                && let Some(image) = image
+                && buffers.slot(&buffer).is_some_and(|slot| slot.copy(image))
+            {
+                stream.ready((image.width() as i32, image.height() as i32).into(), false);
+            } else {
+                frame.failed(FailureReason::BufferConstraints);
+                stream.node = None;
+            }
+        }
+        needs_pixels
+    }
+
+    pub fn present_region(
+        &mut self,
+        extra: Option<&Output>,
+        size: Size<i32, Physical>,
+        area: Rect,
+        pixels: &[u8],
+    ) {
+        self.present_target(
+            extra,
+            None,
+            size,
+            Transform::Normal,
+            Some((pixels, area)),
+            false,
+        );
     }
 
     pub fn present(
@@ -256,7 +367,14 @@ impl Capture {
         pixels: Option<&[u8]>,
         flipped: bool,
     ) {
-        self.present_target(None, None, size, transform, pixels, flipped);
+        self.present_target(
+            None,
+            None,
+            size,
+            transform,
+            pixels.map(|p| (p, Rect::from_size(transform.transform_size(size)))),
+            flipped,
+        );
     }
 
     pub fn present_for(
@@ -271,7 +389,12 @@ impl Capture {
             None,
             size,
             output.current_transform(),
-            pixels,
+            pixels.map(|p| {
+                (
+                    p,
+                    Rect::from_size(output.current_transform().transform_size(size)),
+                )
+            }),
             flipped,
         );
     }
@@ -282,7 +405,7 @@ impl Capture {
             Some(id),
             preview_size(),
             Transform::Normal,
-            pixels,
+            pixels.map(|p| (p, Rect::from_size(preview_size()))),
             flipped,
         );
     }
@@ -293,11 +416,10 @@ impl Capture {
         id: Option<WindowId>,
         size: Size<i32, Physical>,
         transform: Transform,
-        pixels: Option<&[u8]>,
+        pixels: Option<(&[u8], Rect)>,
         flipped: bool,
     ) {
         let size = transform.transform_size(size);
-        let now = clock_gettime(ClockId::Monotonic);
         for stream in self.streams.iter_mut().filter(|s| {
             s.wants_frame() && s.extra.as_ref() == extra && s.preview.as_ref().map(|p| p.0) == id
         }) {
@@ -312,15 +434,7 @@ impl Capture {
                 frame.failed(FailureReason::BufferConstraints);
                 continue;
             }
-            frame.transform(WlTransform::Normal);
-            frame.damage(0, 0, size.w, size.h);
-            frame.presentation_time(
-                (now.tv_sec >> 32) as u32,
-                now.tv_sec as u32,
-                now.tv_nsec as u32,
-            );
-            frame.ready();
-            stream.dirty = false;
+            stream.ready(size, transform != Transform::Normal || flipped);
         }
     }
 }
@@ -328,7 +442,7 @@ impl Capture {
 fn copy(
     buffer: &WlBuffer,
     size: Size<i32, Physical>,
-    pixels: Option<&[u8]>,
+    pixels: Option<(&[u8], Rect)>,
     transform: Transform,
     flipped: bool,
 ) -> bool {
@@ -350,8 +464,13 @@ fn copy(
             {
                 return None;
             }
-            if let Some(pixels) = pixels {
-                write_pixels(size, pixels, transform, flipped, |x, y, bytes| {
+            if let Some((pixels, area)) = pixels {
+                if !Rect::from_size(size).contains_rect(area) {
+                    return None;
+                }
+                write_pixels(area.size, pixels, transform, flipped, |x, y, bytes| {
+                    let x = x + area.loc.x as usize;
+                    let y = y + area.loc.y as usize;
                     // SAFETY: Rotation stays within the validated rows; the compositor's
                     // private pixels cannot overlap the client mapping.
                     unsafe {
@@ -540,7 +659,8 @@ impl Dispatch<Manager, ()> for State {
                     .filter(|_| options.is_empty() && !state.lock.active());
                 match target {
                     Some(Target::Output(output)) if state.capture.enabled => {
-                        let authorized = match client.get_data::<crate::Client>().map(|c| c.role) {
+                        let role = client.get_data::<crate::Client>().map(|c| c.role);
+                        let authorized = match role {
                             Some(Role::Rdp(DisplayId(1))) if output != &state.output => {
                                 (2..=state.extra.login_monitors)
                                     .filter_map(|id| state.extra.output(DisplayId(id)))
@@ -565,6 +685,13 @@ impl Dispatch<Manager, ()> for State {
                             size,
                             (output != &state.output).then(|| output.clone()),
                             None,
+                            state.buffers.capture_node().filter(|_| {
+                                role == Some(Role::Rdp(DisplayId(1)))
+                                    && state.wm.kind == DisplayKind::Virtual
+                                    && state.extra.login_monitors <= 1
+                                    && output == &state.output
+                                    && output.current_transform() == Transform::Normal
+                            }),
                         );
                     }
                     Some(Target::Window(handle))
@@ -579,9 +706,10 @@ impl Dispatch<Manager, ()> for State {
                             preview.as_ref().map(|_| preview_size()),
                             None,
                             preview,
+                            None,
                         );
                     }
-                    _ => state.capture.add(session, None, None, None),
+                    _ => state.capture.add(session, None, None, None, None),
                 }
             }
             manager::Request::CreatePointerCursorSession { session, .. } => {
@@ -610,7 +738,7 @@ impl Dispatch<Cursor, OnceLock<()>> for State {
                     "cursor session already created",
                 );
             } else {
-                state.capture.add(session, None, None, None);
+                state.capture.add(session, None, None, None, None);
             }
         }
     }
@@ -646,6 +774,7 @@ impl Dispatch<Session, ()> for State {
             stream.frame = Some(Request {
                 frame,
                 buffer: None,
+                repair: None,
                 submitted: false,
             });
         }
@@ -669,12 +798,18 @@ impl Dispatch<Frame, ()> for State {
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
-        let Some((r, stopped, dirty, extra, preview)) =
+        let Some((r, stopped, dirty, extra, preview, dma)) =
             state.capture.streams.iter_mut().find_map(|s| {
-                s.frame
-                    .as_mut()
-                    .filter(|r| r.frame == *frame)
-                    .map(|r| (r, s.stopped, s.dirty, s.extra.as_ref(), s.preview.as_ref()))
+                s.frame.as_mut().filter(|r| r.frame == *frame).map(|r| {
+                    (
+                        r,
+                        s.stopped,
+                        s.damage.is_some(),
+                        s.extra.as_ref(),
+                        s.preview.as_ref(),
+                        s.node.is_some(),
+                    )
+                })
             })
         else {
             return;
@@ -694,6 +829,18 @@ impl Dispatch<Frame, ()> for State {
                 frame::Error::InvalidBufferDamage,
                 "invalid damage rectangle",
             ),
+            frame::Request::DamageBuffer {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let rect = Rect::from_extremities(
+                    (x, y),
+                    (x.saturating_add(width), y.saturating_add(height)),
+                );
+                r.repair = Some(r.repair.map_or(rect, |old| old.merge(rect)));
+            }
             frame::Request::Capture => {
                 r.submitted = true;
                 let Some(buffer) = r.buffer.take() else {
@@ -723,9 +870,15 @@ impl Dispatch<Frame, ()> for State {
                     })
                 {
                     frame.failed(FailureReason::Stopped);
-                } else if !size
-                    .is_some_and(|size| copy(&buffer, size, None, Transform::Normal, false))
-                {
+                } else if !size.is_some_and(|size| {
+                    if let Ok(dmabuf) = get_dmabuf(&buffer) {
+                        dma && state.buffers.slot(&buffer).is_some()
+                            && dmabuf.width() == size.w as u32
+                            && dmabuf.height() == size.h as u32
+                    } else {
+                        copy(&buffer, size, None, Transform::Normal, false)
+                    }
+                }) {
                     frame.failed(FailureReason::BufferConstraints);
                 } else {
                     r.buffer = Some(buffer);

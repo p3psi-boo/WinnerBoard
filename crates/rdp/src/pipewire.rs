@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use ironrdp_server::{BitmapUpdate, PixelFormat};
+use ironrdp_server::BitmapUpdate;
 use pipewire::{
     self as pw,
     properties::properties,
@@ -115,7 +115,8 @@ fn run(
             match bitmap(buffer.datas_mut(), size) {
                 Ok(Some(bitmap)) => {
                     frames.send_replace(Some(crate::DesktopFrame {
-                        bitmap,
+                        pixels: crate::Pixels::Bitmap(bitmap),
+                        damage: None,
                         monitors: Vec::new(),
                     }));
                 }
@@ -162,9 +163,15 @@ fn run(
             Choice,
             Range,
             Fraction,
-            Fraction { num: 30, denom: 1 },
+            Fraction {
+                num: crate::encoder::MAX_FPS,
+                denom: 1
+            },
             Fraction { num: 0, denom: 1 },
-            Fraction { num: 60, denom: 1 }
+            Fraction {
+                num: crate::encoder::MAX_FPS,
+                denom: 1
+            }
         ),
     );
     let bytes = PodSerializer::serialize(Cursor::new(Vec::new()), &Value::Object(format))
@@ -228,17 +235,14 @@ fn bitmap(planes: &mut [spa::buffer::Data], size: Rectangle) -> Result<Option<Bi
         .get(offset..)
         .and_then(|data| data.get(..len))
         .context("invalid PipeWire chunk")?;
-    let mut pixels = Vec::with_capacity(row * height);
+    let mut pixels = Vec::with_capacity(row * height + crate::INPUT_PADDING);
     for line in bytes.chunks(stride).take(height) {
         pixels.extend_from_slice(&line[..row]);
     }
-    Ok(Some(BitmapUpdate {
-        x: 0,
-        y: 0,
-        width: u16::try_from(size.width)?.try_into()?,
-        height: u16::try_from(size.height)?.try_into()?,
-        stride: row.try_into()?,
-        format: PixelFormat::BgrX32,
-        data: pixels.into(),
-    }))
+    pixels.resize(row * height + crate::INPUT_PADDING, 0);
+    Ok(Some(crate::bgrx(
+        size.width.try_into()?,
+        size.height.try_into()?,
+        pixels.into(),
+    )))
 }

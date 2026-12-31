@@ -1,0 +1,13 @@
+[package]
+name = "winnerboard-graphics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ash = { version = "0.38", default-features = false }
+bytemuck = { version = "1", features = ["derive"] }
+futures-lite = "2"
+rustix = { version = "1", features = ["fs"] }
+wgpu = { version = "27", default-features = false, features = ["std", "vulkan", "gles", "wgsl"] }

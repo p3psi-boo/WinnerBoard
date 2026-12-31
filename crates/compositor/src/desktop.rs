@@ -162,6 +162,7 @@ impl State {
             use std::io::Write;
             let (size, pixels) = frame.ok_or(io::ErrorKind::InvalidData)?;
             let mut command = Command::new(env::current_exe()?.with_file_name("winnerboard-ink"));
+            self.graphics.options.configure(&mut command);
             command
                 .arg("--annotate")
                 .arg(size.w.to_string())
@@ -368,6 +369,7 @@ impl State {
         let (channel, peer) = UnixDatagram::pair()?;
         channel.set_nonblocking(true)?;
         let mut command = Command::new("dbus-run-session");
+        self.graphics.options.configure(&mut command);
         if let Some(config) = option_env!("WINNERBOARD_DBUS_CONFIG") {
             command.arg(format!("--config-file={config}"));
         }

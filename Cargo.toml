@@ -13,6 +13,7 @@ pangocairo = "0.22"
 winnerboard-core = { path = "crates/core-model" }
 winnerboard-motion = { path = "crates/motion" }
 winnerboard-input = { path = "crates/input" }
+winnerboard-graphics = { path = "crates/graphics" }
 winnerboard-session = { path = "crates/session" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

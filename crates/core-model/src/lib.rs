@@ -17,6 +17,52 @@ pub struct SessionId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayId(pub u32);
 
+pub enum RdpEncoder {
+    Auto,
+    Nvenc(Option<u8>),
+    Vaapi(Option<String>),
+    Software,
+}
+
+impl RdpEncoder {
+    pub fn parse(
+        enabled: bool,
+        mode: Option<String>,
+        device: Option<String>,
+    ) -> Result<Option<Self>, &'static str> {
+        if !enabled {
+            return if mode.is_some() || device.is_some() {
+                Err("encoder and encode-device require AVC")
+            } else {
+                Ok(None)
+            };
+        }
+        Ok(Some(match (mode.as_deref().unwrap_or("auto"), device) {
+            ("auto", None) => Self::Auto,
+            ("software", None) => Self::Software,
+            ("nvenc", None) => Self::Nvenc(None),
+            ("nvenc", Some(id)) if id.bytes().all(|b| b.is_ascii_digit()) => Self::Nvenc(Some(
+                id.parse()
+                    .map_err(|_| "expected an NVENC ordinal from 0 to 255")?,
+            )),
+            ("vaapi", None) => Self::Vaapi(None),
+            ("vaapi", Some(path))
+                if path
+                    .strip_prefix("/dev/dri/renderD")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) =>
+            {
+                Self::Vaapi(Some(path))
+            }
+            (_, Some(_)) => {
+                return Err(
+                    "encode-device requires nvenc with an ordinal or vaapi with /dev/dri/renderD<number>",
+                );
+            }
+            _ => return Err("expected encoder auto|nvenc|vaapi|software"),
+        }))
+    }
+}
+
 pub fn rdp_desktop_size(monitors: &[[u16; 2]]) -> Option<[u16; 2]> {
     if !(2..=4).contains(&monitors.len()) {
         return None;

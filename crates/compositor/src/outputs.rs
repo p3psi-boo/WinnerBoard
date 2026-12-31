@@ -1,23 +1,20 @@
 use std::time::{Duration, Instant};
 
 use smithay::{
-    backend::{
-        allocator::Fourcc,
-        renderer::{
-            Bind, ExportMem, Offscreen, TextureMapping, damage::OutputDamageTracker,
-            pixman::PixmanRenderer,
-        },
-    },
+    backend::renderer::damage::OutputDamageTracker,
     desktop::{Space, Window},
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
-    reexports::{pixman::Image, wayland_server::backend::GlobalId},
+    reexports::wayland_server::backend::GlobalId,
     utils::{Logical, Physical, Point, Rectangle, Size, Transform},
 };
 use winnerboard_core::{Action, Display, DisplayConfig, DisplayId, DisplayKind, WorkspaceId};
 
 use winnerboard_session::{OutputKey, SavedOutput};
 
-use crate::{Result, State, display::Backend};
+use crate::{
+    Result, State,
+    display::{Backend, Canvas},
+};
 
 pub(crate) fn frame_interval(output: &Output, limit: i32) -> Duration {
     Duration::from_secs_f64(1000.0 / f64::from(output.current_mode().unwrap().refresh.min(limit)))
@@ -162,21 +159,8 @@ pub fn mode_config(
 }
 
 struct Virtual {
-    renderer: PixmanRenderer,
-    image: Image<'static, 'static>,
+    canvas: Canvas,
     damage: OutputDamageTracker,
-}
-
-impl Virtual {
-    fn new(output: &Output) -> Result<Self> {
-        let mut renderer = PixmanRenderer::new()?;
-        let size = output.current_mode().unwrap().size;
-        Ok(Self {
-            image: renderer.create_buffer(Fourcc::Xrgb8888, (size.w, size.h).into())?,
-            damage: OutputDamageTracker::from_output(output),
-            renderer,
-        })
-    }
 }
 
 struct Head {
@@ -222,8 +206,8 @@ impl Extra {
     pub fn request_frames(&mut self, visible: bool) {
         for head in &mut self.heads {
             head.pending = visible || head.kind == DisplayKind::Physical;
-            if !visible && head.target.is_some() {
-                crate::display::clear_scene::<PixmanRenderer>(&head.output);
+            if !visible && let Some(target) = &head.target {
+                target.canvas.clear(&head.output);
             }
         }
     }
@@ -671,7 +655,12 @@ impl State {
             });
         output.change_current_state(Some(mode), None, None, Some((right, 0).into()));
         let target = (kind == DisplayKind::Virtual)
-            .then(|| Virtual::new(&output))
+            .then(|| -> Result<_> {
+                Ok(Virtual {
+                    canvas: Canvas::new(&self.graphics, mode.size)?,
+                    damage: OutputDamageTracker::from_output(&output),
+                })
+            })
             .transpose()?;
         let desk = match desk.or(preferred) {
             Some(id) => id,
@@ -959,24 +948,19 @@ impl State {
         let mut images = Vec::new();
         for &(index, ref output, mode, _, _) in &plan {
             if index != 0 && mode.size != output.current_mode().unwrap().size {
-                let target = self.extra.heads[index - 1].target.as_mut().unwrap();
-                images.push((
-                    index,
-                    target
-                        .renderer
-                        .create_buffer(Fourcc::Xrgb8888, (mode.size.w, mode.size.h).into())?,
-                ));
+                images.push((index, Canvas::new(&self.graphics, mode.size)?));
             }
         }
         if let Some((_, _, mode, _, _)) = plan.iter().find(|(index, ..)| *index == 0)
             && mode.size != self.output.current_mode().unwrap().size
         {
-            backend.resize_virtual(mode.size)?;
+            backend.resize_virtual(&self.graphics, mode.size)?;
+            self.metrics.graphics = backend.diagnostics();
         }
         self.decide(false);
         self.cancel_touches();
         for (index, image) in images {
-            self.extra.heads[index - 1].target.as_mut().unwrap().image = image;
+            self.extra.heads[index - 1].target.as_mut().unwrap().canvas = image;
         }
         if moved {
             self.extra.positioned = true;
@@ -984,7 +968,7 @@ impl State {
         }
         for (index, output, mode, transform, scale) in plan {
             let previous = output.current_mode().unwrap();
-            let rotated = output.current_transform().transform_size(previous.size);
+            let previous_transform = output.current_transform();
             self.discard_output(&output);
             if mode != previous {
                 output.delete_mode(previous);
@@ -996,7 +980,7 @@ impl State {
                 Some(scale),
                 None,
             );
-            if rotated != transform.transform_size(mode.size) {
+            if previous_transform != transform || previous.size != mode.size {
                 if index == 0 {
                     self.capture.resize_main(&output, mode.size);
                 } else {
@@ -1037,39 +1021,11 @@ impl State {
             if let Some(mut target) = head.target.take() {
                 let output = head.output.clone();
                 let desk = head.desk;
-                let size = output.current_mode().unwrap().size;
-                let renderer = &mut target.renderer;
-                let mut buffer = renderer.bind(&mut target.image)?;
-                let result = crate::display::render_desk(
-                    self,
-                    desk,
-                    &output,
-                    renderer,
-                    &mut buffer,
-                    1,
-                    &mut target.damage,
-                )?;
-                if self
-                    .capture
-                    .wants_frame_for(&output, result.damage.is_some())
-                {
-                    let mapping = renderer.copy_framebuffer(
-                        &buffer,
-                        Rectangle::from_size((size.w, size.h).into()),
-                        Fourcc::Xrgb8888,
-                    );
-                    match mapping {
-                        Ok(mapping) => self.capture.present_for(
-                            &output,
-                            size,
-                            renderer.map_texture(&mapping).ok(),
-                            mapping.flipped(),
-                        ),
-                        Err(_) => self.capture.present_for(&output, size, None, false),
-                    }
-                }
-                self.virtual_frame(&output, &result.states, result.damage.is_some(), time);
-                drop(buffer);
+                let (states, damaged) =
+                    target
+                        .canvas
+                        .draw(self, &output, Some(desk), &mut target.damage, true)?;
+                self.virtual_frame(&output, &states, damaged, time);
                 self.extra.heads[index].target = Some(target);
             }
             let head = &mut self.extra.heads[index];

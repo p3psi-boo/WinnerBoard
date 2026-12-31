@@ -5,6 +5,9 @@
   shellBundle ? null,
   clipboardClient ? null,
   tty ? false,
+  renderer ? "auto",
+  gpu ? null,
+  drmDevice ? null,
   cutouts ? [ ],
   powerClient ? null,
   allowPreviews ? false,
@@ -26,6 +29,15 @@
 let
   inherit (pkgs) lib;
   defaultShell = "${shell}/share/winnerboard/shell.pkb";
+  ttyFlags =
+    lib.optionals (drmDevice != null) [
+      "--drm-device"
+      drmDevice
+    ]
+    ++ lib.optionals (powerClient != null) [
+      "--power-client"
+      powerClient
+    ];
   flags = [
     "--shell"
     (if shellBundle == null then defaultShell else shellBundle)
@@ -44,15 +56,19 @@ let
     "--locker"
     (lib.getExe pkgs.swaylock)
   ]
-  ++ lib.optional tty "--tty"
+  ++ lib.optionals (renderer != "auto") [
+    "--renderer"
+    renderer
+  ]
+  ++ lib.optionals (gpu != null) [
+    "--gpu"
+    gpu
+  ]
+  ++ lib.optionals tty ([ "--tty" ] ++ ttyFlags)
   ++ lib.concatMap (c: [
     "--cutout"
     "${toString c.x},${toString c.y},${toString c.width},${toString c.height}"
   ]) cutouts
-  ++ lib.optionals (tty && powerClient != null) [
-    "--power-client"
-    powerClient
-  ]
   ++ lib.optional allowPreviews "--allow-previews"
   ++ lib.optional allowDocuments "--allow-documents"
   ++ lib.optional allowSystem "--allow-system"
@@ -100,11 +116,11 @@ pkgs.runCommand "winnerboard-session"
       --set XDG_CURRENT_DESKTOP WinnerBoard \
       --set WINNERBOARD_QOS ${lib.boolToString qos} \
       ${
-        lib.optionalString (!tty && powerClient != null)
+        lib.optionalString (!tty && ttyFlags != [ ])
           "--run ${lib.escapeShellArg ''
             for arg in "$@"; do
               if [ "$arg" = --tty ]; then
-                set -- --power-client ${lib.escapeShellArg powerClient} "$@"
+                set -- ${lib.escapeShellArgs ttyFlags} "$@"
                 break
               fi
             done

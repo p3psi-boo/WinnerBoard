@@ -18,6 +18,8 @@
             wayland
             pixman
             pipewire
+            ffmpeg.dev
+            libva
             pango
             cairo
             libglvnd
@@ -46,6 +48,7 @@
               libxkbcommon
               wayland
               libglvnd
+              vulkan-loader
               libX11
               libXcursor
               libXi
@@ -121,6 +124,13 @@
                 --set-default XCURSOR_THEME Adwaita
               for program in winnerboard-pocket-host winnerboard-services winnerboard-rdp winnerboard-ink winnerboard-keyboard; do
                 test -x "$out/bin/$program"
+              done
+              wrapProgram "$out/bin/winnerboard-rdp" \
+                --suffix LD_LIBRARY_PATH : /run/opengl-driver/lib
+              for program in winnerboard-pocket-host winnerboard-ink; do
+                wrapProgram "$out/bin/$program" \
+                  --suffix LD_LIBRARY_PATH : ${libraryPath} \
+                  --set-default __EGL_VENDOR_LIBRARY_DIRS ${egl}
               done
               # Keep the DRM owner in its logind session and preserve the services' private bus.
               for program in winnerboard winnerboard-pocket-host winnerboard-ink winnerboard-services; do

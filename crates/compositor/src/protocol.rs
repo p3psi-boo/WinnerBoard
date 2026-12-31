@@ -777,6 +777,7 @@ impl ShmHandler for State {
 impl BufferHandler for State {
     fn buffer_destroyed(&mut self, buffer: &WlBuffer) {
         self.icons.buffer_destroyed(buffer);
+        self.buffers.buffer_destroyed(buffer);
     }
 }
 impl OutputHandler for State {}

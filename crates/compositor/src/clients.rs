@@ -67,14 +67,25 @@ impl State {
         grants: Option<String>,
         audio: Option<std::ffi::OsString>,
         clipboard: bool,
-        avc: bool,
+        avc: Option<winnerboard_core::RdpEncoder>,
     ) -> Result<()> {
         if output != self.wm.scope.display && self.extra.output(output).is_none() {
             return Err("Unknown RDP output".into());
         }
         let mut command = Command::new(env::current_exe()?.with_file_name("winnerboard-rdp"));
-        if avc {
+        if let Some(encoder) = avc {
+            use winnerboard_core::RdpEncoder;
             command.arg("--avc");
+            let (mode, device) = match encoder {
+                RdpEncoder::Auto => ("auto", None),
+                RdpEncoder::Software => ("software", None),
+                RdpEncoder::Nvenc(id) => ("nvenc", id.map(|id| id.to_string())),
+                RdpEncoder::Vaapi(path) => ("vaapi", path),
+            };
+            command.args(["--encoder", mode]);
+            if let Some(device) = device {
+                command.arg("--encode-device").arg(device);
+            }
         }
         command
             .env("WINNERBOARD_RDP_OUTPUT", format!("WB-{}", output.0))
@@ -165,12 +176,13 @@ impl State {
                 ..Client::default()
             }),
         )?;
-        let mut child = Process(
-            command
-                .env("WAYLAND_SOCKET", "0")
-                .stdin(Stdio::from(OwnedFd::from(socket)))
-                .spawn()?,
-        );
+        if role == Role::Shell {
+            // The host takes stdin directly. EGL probing must not consume that connection.
+            command.env_remove("WAYLAND_SOCKET");
+        } else {
+            command.env("WAYLAND_SOCKET", "0");
+        }
+        let mut child = Process(command.stdin(Stdio::from(OwnedFd::from(socket))).spawn()?);
         let pidfd = pidfd_open(Pid::from_child(&child.0), PidfdFlags::empty())?;
         if role == Role::Clipboard {
             self.attach_clipboard_client(client);
@@ -270,6 +282,7 @@ impl Shell {
         commands.set_nonblocking(true)?;
         let mut command =
             Command::new(env::current_exe()?.with_file_name("winnerboard-pocket-host"));
+        state.graphics.options.configure(&mut command);
         command.arg(&bundle);
         if let Some(path) = watched.filter(|path| *path != bundle) {
             command.arg("--reload-from").arg(path);

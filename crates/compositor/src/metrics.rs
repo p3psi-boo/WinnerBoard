@@ -112,6 +112,7 @@ impl InputSource {
 #[derive(Default)]
 pub(crate) struct Metrics {
     pub(crate) enabled: bool,
+    pub(crate) graphics: serde_json::Value,
     battery: Option<u8>,
     temperature: Option<i16>,
     constrained: bool,
@@ -357,7 +358,7 @@ impl Metrics {
         if self.enabled {
             eprintln!(
                 concat!(
-                    r#"{{"type":"winnerboard_metrics","frame_cost_us":{},"submit_interval_us":{},"skipped":{},"#,
+                    r#"{{"type":"winnerboard_metrics","graphics":{},"frame_cost_us":{},"submit_interval_us":{},"skipped":{},"#,
                     r#""late_frames":{},"missed_deadlines":{},"max_consecutive_misses":{},"#,
                     r#""hardware_observed_intervals":{},"hardware_missed_refreshes":{},"#,
                     r#""hardware_max_consecutive_misses":{},"#,
@@ -369,6 +370,7 @@ impl Metrics {
                     r#""input_calls_per_frame":{},"battery_percent":{},"temperature_c":{},"#,
                     r#""constrained":{},"target_frame_interval_us":{}}}"#
                 ),
+                self.graphics,
                 self.frame_cost,
                 self.submit_interval,
                 self.skipped,

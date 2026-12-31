@@ -1,4 +1,11 @@
+mod canvas;
+mod gpu;
+mod nested;
 mod scene;
+mod window;
+
+pub(crate) use canvas::{Canvas, Graphics};
+#[cfg(feature = "tty")]
 pub(crate) use scene::clear as clear_scene;
 
 use std::{cell::RefCell, time::Duration};
@@ -11,9 +18,8 @@ use std::{collections::HashMap, env, fs::File, io::Read};
 use smithay::{
     backend::{
         allocator::Fourcc,
-        egl::{ffi::egl, wrap_egl_call_bool},
         renderer::{
-            Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer, TextureMapping,
+            ExportMem, ImportAll, ImportMem, Offscreen, Renderer, TextureMapping,
             damage::{Error, OutputDamageTracker, RenderOutputResult},
             element::{
                 AsRenderElements, Element, Kind,
@@ -24,10 +30,8 @@ use smithay::{
                 texture::TextureRenderElement,
                 utils::{CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement},
             },
-            gles::{GlesRenderbuffer, GlesRenderer},
-            pixman::PixmanRenderer,
+            gles::GlesRenderer,
         },
-        winit::{WinitEvent, WinitGraphicsBackend, init_from_attributes},
     },
     desktop::{
         Space, layer_map_for_output, space::space_render_elements, utils::send_frames_surface_tree,
@@ -36,13 +40,7 @@ use smithay::{
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::EventLoop,
-        pixman::Image,
         wayland_server::{DisplayHandle, Resource},
-        winit::{
-            dpi::PhysicalSize,
-            raw_window_handle::{HasWindowHandle, RawWindowHandle},
-            window::Window,
-        },
     },
     utils::{Clock, Logical, Monotonic, Physical, Point, Rectangle, Size, Transform},
     wayland::compositor::with_states,
@@ -60,13 +58,8 @@ const CLEAR: [f32; 4] = [0.89, 0.95, 0.96, 1.0];
 const PREVIEW_CLEAR: [f32; 4] = [241.0 / 255.0, 245.0 / 255.0, 249.0 / 255.0, 1.0];
 
 enum Target {
-    Nested {
-        backend: Box<WinitGraphicsBackend<GlesRenderer>>,
-        cursor: CursorIcon,
-        set_interval: bool,
-        swap: SwapDamage,
-    },
-    Virtual(PixmanRenderer, Image<'static, 'static>),
+    Nested(Box<nested::Nested>),
+    Virtual(Canvas),
     #[cfg(feature = "tty")]
     Physical(Box<crate::tty::Tty>),
 }
@@ -559,20 +552,72 @@ where
     Ok(result)
 }
 
+pub(crate) fn gles_device(renderer: &mut GlesRenderer) -> (String, bool) {
+    let name = renderer
+        .with_context(|gl| {
+            // The context is current for the duration of the callback.
+            let name = unsafe { gl.GetString(smithay::backend::renderer::gles::ffi::RENDERER) };
+            if name.is_null() {
+                return String::new();
+            }
+            unsafe { std::ffi::CStr::from_ptr(name.cast()) }
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_default();
+    let hardware = !name.is_empty() && !winnerboard_graphics::software(&name);
+    (name, hardware)
+}
+
 impl Backend {
     pub(crate) fn gles(&mut self) -> Option<&mut GlesRenderer> {
         match &mut self.target {
-            Target::Nested { backend, .. } => Some(backend.renderer()),
+            Target::Nested(nested) => nested.gles(),
             Target::Virtual(..) => None,
             #[cfg(feature = "tty")]
-            Target::Physical(tty) => Some(tty.gles()),
+            Target::Physical(tty) => tty.gles(),
         }
     }
 
-    #[cfg(feature = "tty")]
-    pub(crate) fn drm_fd(&self) -> Option<smithay::backend::drm::DrmDeviceFd> {
+    pub(crate) fn canvas(&self) -> Option<&Canvas> {
         match &self.target {
-            Target::Physical(tty) => Some(tty.drm_fd()),
+            Target::Virtual(canvas) => Some(canvas),
+            Target::Nested(nested) => nested.canvas(),
+            #[cfg(feature = "tty")]
+            Target::Physical(tty) => tty.canvas(),
+        }
+    }
+
+    fn renderer(&self) -> winnerboard_graphics::Renderer {
+        match self.canvas() {
+            Some(canvas) => canvas
+                .device()
+                .map_or(winnerboard_graphics::Renderer::Software, |gpu| {
+                    gpu.renderer()
+                }),
+            None => winnerboard_graphics::Renderer::Gles,
+        }
+    }
+
+    pub(crate) fn diagnostics(&mut self) -> serde_json::Value {
+        let backend = self.renderer().name();
+        let (name, hardware) = if let Some(device) = self.canvas().and_then(Canvas::device) {
+            (device.name().to_owned(), device.hardware())
+        } else if self.canvas().is_none()
+            && let Some(renderer) = self.gles()
+        {
+            gles_device(renderer)
+        } else {
+            ("Pixman".into(), false)
+        };
+        eprintln!("Compositor: {backend} on {name}");
+        serde_json::json!({"renderer":backend, "device":name, "hardware":hardware})
+    }
+
+    #[cfg(feature = "tty")]
+    pub(crate) fn tty(&self) -> Option<&crate::tty::Tty> {
+        match &self.target {
+            Target::Physical(tty) => Some(tty),
             _ => None,
         }
     }
@@ -582,13 +627,17 @@ impl Backend {
         events: &EventLoop<State>,
         headless: bool,
         tty: bool,
+        graphics: &Graphics,
+        drm_device: Option<&std::path::Path>,
     ) -> crate::Result<(Self, Output, DisplayKind)> {
+        #[cfg(not(feature = "tty"))]
+        let _ = drm_device;
         let (target, mode, kind) = if tty {
             #[cfg(not(feature = "tty"))]
             return Err("--tty requires a build with --features tty".into());
             #[cfg(feature = "tty")]
             {
-                let (backend, mode) = crate::tty::Tty::init(events)?;
+                let (backend, mode) = crate::tty::Tty::init(events, graphics, drm_device)?;
                 (
                     Target::Physical(Box::new(backend)),
                     mode,
@@ -596,10 +645,8 @@ impl Backend {
                 )
             }
         } else if headless {
-            let mut renderer = PixmanRenderer::new()?;
-            let buffer = renderer.create_buffer(Fourcc::Xrgb8888, SIZE.into())?;
             (
-                Target::Virtual(renderer, buffer),
+                Target::Virtual(Canvas::new(graphics, SIZE.into())?),
                 Mode {
                     size: SIZE.into(),
                     refresh: 60_000,
@@ -607,38 +654,9 @@ impl Backend {
                 DisplayKind::Virtual,
             )
         } else {
-            let (backend, source) = init_from_attributes::<GlesRenderer>(
-                Window::default_attributes()
-                    .with_title("WinnerBoard")
-                    .with_inner_size(PhysicalSize::new(SIZE.0 as u32, SIZE.1 as u32))
-                    .with_min_inner_size(PhysicalSize::new(320, 240)),
-            )?;
-            events
-                .handle()
-                .insert_source(source, |event, _, state| match event {
-                    WinitEvent::Input(event) => state.input_event(event, None),
-                    WinitEvent::Focus(false) => state.cancel_input(),
-                    WinitEvent::Redraw => state.redraw = true,
-                    WinitEvent::Resized { size, .. }
-                        if !size.is_empty()
-                            && state.output.current_mode().unwrap().size != size =>
-                    {
-                        state.resize_output(size);
-                    }
-                    WinitEvent::CloseRequested => state.running = false,
-                    _ => {}
-                })?;
-            let size = backend.window_size();
+            let (nested, size) = nested::Nested::new(events, graphics)?;
             (
-                Target::Nested {
-                    set_interval: matches!(
-                        backend.window().window_handle()?.as_raw(),
-                        RawWindowHandle::Wayland(_)
-                    ),
-                    backend: Box::new(backend),
-                    cursor: CursorIcon::Default,
-                    swap: SwapDamage::default(),
-                },
+                Target::Nested(Box::new(nested)),
                 Mode {
                     size,
                     refresh: 60_000,
@@ -661,123 +679,48 @@ impl Backend {
         Ok((Self { target, damage }, output, kind))
     }
 
-    pub fn resize_virtual(&mut self, size: Size<i32, Physical>) -> crate::Result<()> {
-        let Target::Virtual(renderer, image) = &mut self.target else {
+    pub fn resize_virtual(
+        &mut self,
+        graphics: &Graphics,
+        size: Size<i32, Physical>,
+    ) -> crate::Result<()> {
+        let Target::Virtual(canvas) = &mut self.target else {
             return Err("Cannot resize a nested output as a virtual display".into());
         };
-        *image = renderer.create_buffer(Fourcc::Xrgb8888, (size.w, size.h).into())?;
+        *canvas = Canvas::new(graphics, size)?;
         Ok(())
     }
 
     pub fn draw(&mut self, state: &mut State, primary_due: bool) -> crate::Result<()> {
         let output = state.output.clone();
-
-        match &mut self.target {
+        let renderer = self.renderer();
+        let states = match &mut self.target {
             #[cfg(feature = "tty")]
-            Target::Physical(backend) => backend.draw(state, &mut self.damage, primary_due)?,
+            Target::Physical(backend) => {
+                backend.draw(state, &mut self.damage, primary_due)?;
+                if renderer != self.renderer() {
+                    state.metrics.graphics = self.diagnostics();
+                }
+                return Ok(());
+            }
             _ if !primary_due => return Ok(()),
-            Target::Nested {
-                backend,
-                cursor,
-                set_interval,
-                swap,
-            } => {
-                let icon = if state.consent.is_some() && !state.lock.active() {
-                    CursorIcon::Default
-                } else {
-                    state.frame_cursor()
-                };
-                if *cursor != icon {
-                    backend.window().set_cursor(icon);
-                    *cursor = icon;
-                }
-                let size = output.current_mode().unwrap().size;
-                let scale = output.current_scale().fractional_scale();
-                let rotation = output.current_transform().invert();
-                // Reflecting the window framebuffer reverses the rotation. Winit flips swap damage.
-                let transform = rotation + Transform::Flipped180;
-                let mode = (size, smithay::utils::Scale::from(scale), transform);
-                if self.damage.mode().try_into().ok() != Some(mode) {
-                    self.damage = OutputDamageTracker::new(size, scale, transform);
-                    swap.groups = None;
-                }
-                if state.lock.active() {
-                    swap.groups = None;
-                }
-                let age = backend.buffer_age().unwrap_or(0);
-                let (result, copy) = {
-                    let (renderer, mut framebuffer) = backend.bind()?;
-                    let result = render(
-                        state,
-                        renderer,
-                        &mut framebuffer,
-                        age,
-                        &mut self.damage,
-                        Some(swap),
-                    )?;
-                    let copy = state.copy_output(renderer, &framebuffer, result.damage.is_some());
-                    (result, copy)
-                };
-                if let Some(damage) = result.damage {
-                    // The compositor already paces submissions. A second wait on the
-                    // parent Wayland frame callback blocks input on this same thread.
-                    if *set_interval && backend.egl_surface().is_current() {
-                        *set_interval = false;
-                        // SAFETY: the nested renderer just made this draw surface current.
-                        if let Err(error) = wrap_egl_call_bool(|| unsafe {
-                            egl::SwapInterval(egl::GetCurrentDisplay(), 0)
-                        }) {
-                            eprintln!("Nested EGL swap interval: {error}");
-                        }
-                    }
-                    let extent = rotation.transform_size(size);
-                    let damage: Vec<_> = damage
-                        .iter()
-                        .map(|rect| rotation.transform_rect_in(*rect, &extent))
-                        .collect();
-                    backend.submit(Some(&damage))?;
-                    state.presentation_submitted(&output, &result.states);
-                    state.presentation_shown(
-                        &output,
-                        Clock::<Monotonic>::new().now().into(),
-                        0,
-                        false,
-                    );
-                    state.consent_ready = state.consent.is_some() && !state.lock.active();
-                    state.lock.presented();
-                } else {
-                    state.discard_feedback(&output);
-                }
-                // GLES map_texture makes a surfaceless context current; swap the window first.
-                if let Some(mapping) = copy {
-                    state.send_copy(backend.renderer(), mapping);
-                }
-                state.send_previews::<_, GlesRenderbuffer>(backend.renderer());
+            Target::Nested(nested) => nested.draw(state, &mut self.damage)?,
+            Target::Virtual(canvas) => {
+                let (states, damaged) =
+                    canvas.draw(state, &output, None, &mut self.damage, true)?;
+                damaged.then_some(states)
             }
-            Target::Virtual(renderer, image) => {
-                let mut framebuffer = renderer.bind(image)?;
-                let result = render(state, renderer, &mut framebuffer, 1, &mut self.damage, None)?;
-                if result.damage.is_some() {
-                    state.presentation_submitted(&output, &result.states);
-                    state.presentation_shown(
-                        &output,
-                        Clock::<Monotonic>::new().now().into(),
-                        0,
-                        false,
-                    );
-                    state.consent_ready = state.consent.is_some() && !state.lock.active();
-                    state.lock.presented();
-                } else {
-                    state.discard_feedback(&output);
-                }
-                if let Some(mapping) =
-                    state.copy_output(renderer, &framebuffer, result.damage.is_some())
-                {
-                    state.send_copy(renderer, mapping);
-                }
-                drop(framebuffer);
-                state.send_previews::<_, Image<'static, 'static>>(renderer);
-            }
+        };
+        if renderer != self.renderer() {
+            state.metrics.graphics = self.diagnostics();
+        }
+        if let Some(states) = states {
+            state.presentation_submitted(&output, &states);
+            state.presentation_shown(&output, Clock::<Monotonic>::new().now().into(), 0, false);
+            state.consent_ready = state.consent.is_some() && !state.lock.active();
+            state.lock.presented();
+        } else {
+            state.discard_feedback(&output);
         }
         Ok(())
     }
@@ -855,7 +798,7 @@ impl State {
             })
     }
 
-    pub(crate) fn send_previews<R, T>(&mut self, renderer: &mut R)
+    pub(crate) fn send_previews<R, T>(&mut self, renderer: &mut R, transform: Transform)
     where
         R: ExportMem + ImportAll + Offscreen<T>,
         R::TextureId: Clone + 'static,
@@ -864,7 +807,7 @@ impl State {
             return;
         }
         for id in self.capture.pending_previews() {
-            if let Some(mapping) = self.copy_preview::<R, T>(renderer, id)
+            if let Some(mapping) = self.copy_preview::<R, T>(renderer, id, transform)
                 && let Ok(pixels) = renderer.map_texture(&mapping)
             {
                 self.capture
@@ -875,7 +818,12 @@ impl State {
         }
     }
 
-    fn copy_preview<R, T>(&self, renderer: &mut R, id: WindowId) -> Option<R::TextureMapping>
+    fn copy_preview<R, T>(
+        &self,
+        renderer: &mut R,
+        id: WindowId,
+        transform: Transform,
+    ) -> Option<R::TextureMapping>
     where
         R: ExportMem + ImportAll + Offscreen<T>,
         R::TextureId: Clone + 'static,
@@ -907,11 +855,6 @@ impl State {
             .create_buffer(Fourcc::Xrgb8888, (w, h).into())
             .ok()?;
         let mut framebuffer = renderer.bind(&mut target).ok()?;
-        let transform = if self.wm.kind != DisplayKind::Virtual {
-            Transform::Flipped180
-        } else {
-            Transform::Normal
-        };
         OutputDamageTracker::new((w, h), scale, transform)
             .render_output(renderer, &mut framebuffer, 0, &elements, PREVIEW_CLEAR)
             .ok()?;
@@ -924,27 +867,30 @@ impl State {
             .ok()
     }
 
+    fn wants_copy(&mut self, damage: Option<&[Rectangle<i32, Physical>]>) -> bool {
+        if self.lock.active() || self.consent.is_some() {
+            return false;
+        }
+        let capture = self.capture.wants_frame(damage);
+        let size = self.output.current_mode().unwrap().size;
+        let annotation = self.wants_annotation();
+        if annotation && (!(1..=4096).contains(&size.w) || !(1..=4096).contains(&size.h)) {
+            self.deliver_annotation(None);
+            return capture;
+        }
+        capture || annotation
+    }
+
     pub(crate) fn copy_output<R: ExportMem>(
         &mut self,
         renderer: &mut R,
         framebuffer: &R::Framebuffer<'_>,
-        damaged: bool,
+        damage: Option<&[Rectangle<i32, Physical>]>,
     ) -> Option<Result<R::TextureMapping, R::Error>> {
-        if self.lock.active() || self.consent.is_some() {
-            return None;
-        }
-        let capture = self.capture.wants_frame(damaged);
-        let annotation = self.wants_annotation();
-        if !capture && !annotation {
+        if !self.wants_copy(damage) {
             return None;
         }
         let size = self.output.current_mode().unwrap().size;
-        if annotation && (!(1..=4096).contains(&size.w) || !(1..=4096).contains(&size.h)) {
-            self.deliver_annotation(None);
-            if !capture {
-                return None;
-            }
-        }
         let region = Rectangle::from_size((size.w, size.h).into());
         Some(renderer.copy_framebuffer(framebuffer, region, Fourcc::Xrgb8888))
     }
@@ -954,25 +900,25 @@ impl State {
         renderer: &mut R,
         copy: Result<R::TextureMapping, R::Error>,
     ) {
-        let size = self.output.current_mode().unwrap().size;
         let nested = self.wm.kind == DisplayKind::Nested;
-        let transform = self.output.current_transform();
         if let Err(error) = copy.and_then(|mapping| {
             let pixels = renderer.map_texture(&mapping)?;
-            let flipped = nested && mapping.flipped();
-            self.capture.present(size, transform, Some(pixels), flipped);
-            if self.wants_annotation() {
-                self.deliver_annotation(crate::capture::annotation_frame(
-                    size, pixels, transform, flipped,
-                ));
-            }
+            self.deliver_copy(Some(pixels), nested && mapping.flipped());
             Ok(())
         }) {
             eprintln!("Reading output: {error}");
-            self.capture.present(size, transform, None, false);
-            if self.wants_annotation() {
-                self.deliver_annotation(None);
-            }
+            self.deliver_copy(None, false);
+        }
+    }
+
+    fn deliver_copy(&mut self, pixels: Option<&[u8]>, flipped: bool) {
+        let size = self.output.current_mode().unwrap().size;
+        let transform = self.output.current_transform();
+        self.capture.present(size, transform, pixels, flipped);
+        if self.wants_annotation() {
+            self.deliver_annotation(pixels.and_then(|bytes| {
+                crate::capture::annotation_frame(size, bytes, transform, flipped)
+            }));
         }
     }
 

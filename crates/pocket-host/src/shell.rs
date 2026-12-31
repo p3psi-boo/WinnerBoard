@@ -297,6 +297,7 @@ impl Shell {
             1,
             Instant::now(),
             None,
+            &mut None,
         )?;
         self.damage.invalidate();
         Ok(())
@@ -884,6 +885,7 @@ impl Shell {
         density: u32,
         now: Instant,
         repair: Option<DamagePlan>,
+        gpu: &mut Option<crate::gpu::Gpu>,
     ) -> Result<(bool, DamagePlan)> {
         let now = now.max(self.last_frame);
         let theme = self
@@ -937,15 +939,27 @@ impl Shell {
             .map_err(|e| format!("Shell damage: {e:?}"))?;
         // Native thumbnails are drawn after the DrawList and may have moved or disappeared.
         damage.add_region(self.preview_bounds);
-        if let Some(repair) = repair {
+        let screen = DamageRect::new(0, 0, width / density as i32, height / density as i32);
+        let repaint = if let Some(repair) = repair {
             // The back buffer also missed the last commit. Report only this frame's changes.
             let mut repaint = damage;
             for rect in repair.regions() {
                 repaint.add_region(*rect);
             }
-            let repaint = repaint
+            repaint
                 .with_policy(DamagePolicy::default())
-                .map_err(|e| format!("Shell redraw: {e:?}"))?;
+                .map_err(|e| format!("Shell redraw: {e:?}"))?
+        } else {
+            DamagePlan::full(screen)
+        };
+        if let Some(renderer) = gpu {
+            if let Err(error) = renderer.draw(&core.ui, words, target, &repaint, pixels) {
+                eprintln!("Shell GPU disabled: {error}");
+                *gpu = None;
+                damage = DamagePlan::full(screen);
+                pocket_raster::render_scaled_argb(&core.ui, words, pixels, density);
+            }
+        } else if repair.is_some() {
             pocket_raster::render_scaled_argb_regions(
                 &core.ui,
                 words,

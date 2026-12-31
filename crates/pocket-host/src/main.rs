@@ -1,4 +1,5 @@
 mod glyphs;
+mod gpu;
 mod icons;
 mod ime;
 mod motion;
@@ -149,6 +150,7 @@ struct Host {
     viewport: WpViewport,
     input_scale: Option<[f64; 2]>,
     shell: Shell,
+    gpu: Option<gpu::Gpu>,
     loading_icons: bool,
     previews: previews::Previews,
     size: Option<[u32; 2]>,
@@ -287,6 +289,7 @@ fn main() -> Result<()> {
         viewport,
         input_scale: None,
         shell: Shell::load(Path::new(&path))?,
+        gpu: gpu::Gpu::new(),
         loading_icons: false,
         previews: previews::Previews::new(&globals, &qh),
         size: None,
@@ -345,6 +348,9 @@ fn main() -> Result<()> {
                 host.pen_contact = false;
                 host.fingers.clear();
                 host.annotation = None;
+                if let Some(gpu) = &mut host.gpu {
+                    gpu.clear_resources();
+                }
                 host.shell = next;
                 host.tick_clock();
                 host.dirty = true;
@@ -434,9 +440,13 @@ fn main() -> Result<()> {
                 (buffer, pixels, None)
             };
             let pixels = &mut pixels[..(stride * height) as usize];
-            let (animating, mut damage) =
-                host.shell
-                    .draw(pixels, density, host.presentation.animation_time(), repair)?;
+            let (animating, mut damage) = host.shell.draw(
+                pixels,
+                density,
+                host.presentation.animation_time(),
+                repair,
+                &mut host.gpu,
+            )?;
             host.dirty = animating;
             damage.add_region(host.shell.draw_previews(
                 &mut host.previews,

@@ -323,7 +323,7 @@ pub async fn control(
                         sender.stop();
                         connected = false;
                     }
-                    input if connected => sender.input(input, caps, mapping, frames.borrow().as_ref().map(|frame| &frame.bitmap)),
+                    input if connected => sender.input(input, caps, mapping, frames.borrow().as_ref().and_then(|frame| frame.pixels.bitmap())),
                     _ => {}
                 }
             }
