@@ -16,6 +16,12 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    thread,
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::timeout,
 };
 use wayland_client::{
     Connection, Dispatch, EventQueue, QueueHandle, delegate_noop, event_created_child,
@@ -48,6 +54,22 @@ struct Shared {
     disabled: AtomicBool,
     connection: Connection,
     capture: QueueHandle<crate::capture::Capture>,
+    downloads: mpsc::Sender<Download>,
+}
+
+struct Download {
+    frame: Arc<Frame>,
+    reply: oneshot::Sender<io::Result<BitmapUpdate>>,
+}
+
+struct PendingRead<'a>(Option<&'a Frame>);
+
+impl Drop for PendingRead<'_> {
+    fn drop(&mut self) {
+        if let Some(frame) = self.0 {
+            frame.disable();
+        }
+    }
 }
 
 struct Allocation(Option<WlBuffer>);
@@ -95,7 +117,24 @@ impl Frame {
         }
     }
 
-    pub(crate) fn download(&self) -> io::Result<BitmapUpdate> {
+    pub(crate) async fn download(self: &Arc<Self>) -> io::Result<BitmapUpdate> {
+        let mut pending = PendingRead(Some(self));
+        let (reply, result) = oneshot::channel();
+        self.shared
+            .downloads
+            .try_send(Download {
+                frame: self.clone(),
+                reply,
+            })
+            .map_err(io::Error::other)?;
+        let bitmap = timeout(Duration::from_secs(2), result)
+            .await?
+            .map_err(io::Error::other)??;
+        pending.0 = None;
+        Ok(bitmap)
+    }
+
+    fn read_pixels(&self) -> io::Result<BitmapUpdate> {
         let row = usize::from(self.size.width) * 4;
         let mut data = vec![0; row * usize::from(self.size.height) + crate::INPUT_PADDING];
         sync(&self.file, READ)?;
@@ -124,16 +163,32 @@ impl Pool {
             (meta.file_type().is_char_device() && meta.rdev() == node).then_some((file, path))
         })?;
         let queue = connection.new_event_queue();
+        let device = Device::new(file).ok()?;
+        let manager = globals.bind(&queue.handle(), 3..=3, ()).ok()?;
+        // The capture pool outlives RDP connections. Its single reader may
+        // block inside a driver and must not hold up Tokio shutdown.
+        let (downloads, mut requests) = mpsc::channel::<Download>(1);
+        thread::Builder::new()
+            .name("rdp-readback".into())
+            .spawn(move || {
+                while let Some(Download { frame, reply }) = requests.blocking_recv() {
+                    if frame.enabled() && !reply.is_closed() {
+                        let _ = reply.send(frame.read_pixels());
+                    }
+                }
+            })
+            .ok()?;
         Some(Self {
             node,
-            device: Device::new(file).ok()?,
-            manager: globals.bind(&queue.handle(), 3..=3, ()).ok()?,
+            device,
+            manager,
             queue,
             shared: Arc::new(Shared {
                 path: path.clone(),
                 disabled: AtomicBool::new(false),
                 connection: connection.clone(),
                 capture: capture.clone(),
+                downloads,
             }),
         })
     }

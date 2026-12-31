@@ -404,7 +404,7 @@ pub fn run(
             }
             screen.rejected = false;
             screen.damage = None;
-            let frame = screen.session.create_frame(&qh, index);
+            let frame = screen.session.create_frame(&qh, (index, (width, height)));
             let slot = screen.buffers.last_mut().unwrap();
             frame.attach_buffer(&slot.buffer);
             if let Some(rect) = slot.repair.take() {
@@ -534,17 +534,17 @@ impl Dispatch<Session, usize> for Capture {
     }
 }
 
-impl Dispatch<CaptureFrame, usize> for Capture {
+impl Dispatch<CaptureFrame, (usize, (u32, u32))> for Capture {
     fn event(
         state: &mut Self,
         frame: &CaptureFrame,
         event: frame::Event,
-        index: &usize,
+        &(index, size): &(usize, (u32, u32)),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         let resizable = state.resizable;
-        let state = &mut state.screens[*index];
+        let state = &mut state.screens[index];
         if state.frame.as_ref() != Some(frame) {
             return;
         }
@@ -579,7 +579,15 @@ impl Dispatch<CaptureFrame, usize> for Capture {
                         .map_or_else(|| rect.clone(), |old| old.union(&rect)),
                 );
             }
-            frame::Event::Ready => state.ready = true,
+            frame::Event::Ready => {
+                // A same-size request accepted after Done has already consumed
+                // the compositor's full damage for this configuration.
+                if state.configured && state.size == Some(size) {
+                    state.configured = false;
+                    state.damage = None;
+                }
+                state.ready = true;
+            }
             frame::Event::Failed {
                 reason: WEnum::Value(FailureReason::BufferConstraints),
             } if resizable

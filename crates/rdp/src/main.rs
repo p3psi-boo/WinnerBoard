@@ -33,7 +33,7 @@ use ironrdp_server::{
     ServerEvent, ServerResult, autodetect::AutoDetectHandles,
 };
 use tokio::sync::{oneshot, watch};
-use tokio::time::{Duration, Instant, sleep_until, timeout, timeout_at};
+use tokio::time::{Duration, Instant, sleep_until, timeout_at};
 use tokio_rustls::rustls::{
     ServerConfig,
     crypto::aws_lc_rs,
@@ -614,13 +614,10 @@ impl RdpServerDisplayUpdates for Updates {
                                 encoder,
                             };
                         }
-                        let read = slot.clone();
-                        let download = tokio::task::spawn_blocking(move || read.download());
-                        match timeout(Duration::from_secs(2), download).await {
-                            Ok(Ok(Ok(bitmap))) => bitmap,
-                            failure => {
-                                eprintln!("RDP DMA-BUF readback failed: {failure:?}");
-                                slot.disable();
+                        match slot.download().await {
+                            Ok(bitmap) => bitmap,
+                            Err(error) => {
+                                eprintln!("RDP DMA-BUF readback failed: {error}");
                                 return Prepared {
                                     frame: pixels,
                                     transfer: None,
