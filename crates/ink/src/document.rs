@@ -33,7 +33,7 @@ pub struct Document {
     pub scale: f64,
     pub offset: [f64; 2],
     note: Note,
-    pub base: Option<(pangocairo::cairo::ImageSurface, usize)>,
+    pub base: Option<crate::paint::Canvas>,
     active: Option<Stroke>,
     undone: Vec<Stroke>,
     point_count: usize,
@@ -237,7 +237,9 @@ impl Document {
     }
 
     pub fn cancel(&mut self) {
-        self.active = None;
+        if self.active.take().is_some() {
+            self.base = None;
+        }
     }
 
     pub fn undo(&mut self) {

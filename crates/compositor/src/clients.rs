@@ -78,10 +78,23 @@ impl State {
         }
         command
             .env("WINNERBOARD_RDP_OUTPUT", format!("WB-{}", output.0))
+            .env_remove("WINNERBOARD_RDP_MONITORS")
             .env_remove("WINNERBOARD_RDP_SESSION")
             .env_remove("WINNERBOARD_RDP_AUDIO")
             .env_remove("WINNERBOARD_RDP_CLIPBOARD")
             .env_remove("WINNERBOARD_RDP_INPUT");
+        if self.extra.login_monitors > 0 {
+            let (names, sizes): (Vec<_>, Vec<_>) = std::iter::once(&self.output)
+                .chain(self.extra.outputs().map(|(head, _)| head))
+                .map(|o| {
+                    let size = o.current_mode().unwrap().size;
+                    (o.name(), [size.w, size.h])
+                })
+                .unzip();
+            command
+                .env("WINNERBOARD_RDP_OUTPUT", names.join(","))
+                .env("WINNERBOARD_RDP_MONITORS", serde_json::to_string(&sizes)?);
+        }
         if let Some(monitor) = audio {
             command.env("WINNERBOARD_RDP_AUDIO", monitor);
         }

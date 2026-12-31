@@ -41,6 +41,7 @@ impl WindowMenu {
     fn paint(
         &self,
         Appearance {
+            accent,
             dark,
             large_text,
             contrast,
@@ -101,6 +102,11 @@ impl WindowMenu {
                     ctx.set_source_rgb(1.0, 1.0, 1.0);
                 } else if contrast {
                     ctx.set_source_rgb(0.0, 0.0, 0.0);
+                } else if let Some(rgb) = accent
+                    && !close
+                {
+                    let [r, g, b] = rgb.map(|channel| f64::from(channel) / 255.);
+                    ctx.set_source_rgba(r, g, b, 0.24);
                 } else if dark && close {
                     ctx.set_source_rgb(0.45, 0.11, 0.11);
                 } else if dark {
@@ -118,7 +124,7 @@ impl WindowMenu {
                 ctx.set_source_rgb(1.0, 1.0, 1.0);
             } else if dark && close {
                 ctx.set_source_rgb(1.0, 0.79, 0.79);
-            } else if dark && selected {
+            } else if dark && selected && accent.is_none() {
                 ctx.set_source_rgb(0.60, 0.96, 0.89);
             } else if dark {
                 ctx.set_source_rgb(0.95, 0.96, 0.98);

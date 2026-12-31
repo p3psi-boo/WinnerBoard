@@ -3,8 +3,7 @@ use std::{cell::Cell, os::fd::OwnedFd};
 use smithay::{
     backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
     delegate_compositor, delegate_data_device, delegate_layer_shell, delegate_output,
-    delegate_seat, delegate_shm, delegate_text_input_manager, delegate_xdg_decoration,
-    delegate_xdg_shell,
+    delegate_seat, delegate_shm, delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{
         LayerSurface, PopupKind, PopupManager, Window, WindowSurfaceType, find_popup_root_surface,
         get_popup_toplevel_coords, layer_map_for_output,
@@ -73,17 +72,20 @@ use smithay::{
 
 use crate::{Client, Role, State, wm::Placement};
 
+mod keyboard;
+pub(crate) use keyboard::Companion;
+
 const KEYBOARD_NAMESPACE: &str = "winnerboard-keyboard";
 
 smithay::delegate_pointer_gestures!(State);
 
-pub fn init(handle: &DisplayHandle) {
+pub fn init(handle: &DisplayHandle, companion: bool) {
     XdgDecorationState::new::<State>(handle);
     TextInputManagerState::new::<State>(handle);
-    let trusted = |client: &wayland_server::Client| {
-        client
-            .get_data::<Client>()
-            .is_some_and(|data| matches!(data.role, Role::InputMethod | Role::Keyboard))
+    let trusted = move |client: &wayland_server::Client| {
+        client.get_data::<Client>().is_some_and(|data| {
+            data.role == Role::InputMethod || (!companion && data.role == Role::Keyboard)
+        })
     };
     InputMethodManagerState::new::<State, _>(handle, trusted);
     VirtualKeyboardManagerState::new::<State, _>(handle, trusted);
@@ -302,7 +304,6 @@ impl CompositorHandler for State {
         if is_sync_subsurface(surface) {
             return;
         }
-        self.redraw = true;
         let mut root = surface.clone();
         while let Some(parent) = get_parent(&root) {
             root = parent;
@@ -341,12 +342,18 @@ impl CompositorHandler for State {
                 self.initial_window(&toplevel);
             } else if size.is_none() {
                 self.unmap(&root);
-            } else if let Some(window) = self.wm.find(&root) {
+            } else if let Some((index, window)) = self.wm.find_surface(&root) {
                 window.on_commit();
                 if first_frame && decoration_mode(&toplevel).is_none() {
                     self.wm.decoration_changed(&window);
                 }
                 self.wm.window_committed(&window);
+                if !self.lock.active() {
+                    self.primary_pending |= !self.extra.request_desk_frame(self.wm.desks[index].0)
+                        || (self.desktop.previews
+                            && self.desktop.page == winnerboard_core::Page::Overview);
+                    return;
+                }
             } else if surface == &root {
                 self.map(toplevel);
             }
@@ -393,6 +400,7 @@ impl CompositorHandler for State {
                     drop(map);
                     self.sync_keyboard_area();
                     self.refresh_input_popup();
+                    self.redraw = true;
                     return;
                 }
                 drop(map);
@@ -408,8 +416,11 @@ impl CompositorHandler for State {
                     }
                     self.wm.resize(&self.output, Some(size.h));
                 }
+                self.primary_pending = true;
+                return;
             }
         }
+        self.redraw = true;
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
@@ -835,7 +846,6 @@ delegate_data_device!(State);
 delegate_xdg_shell!(State);
 delegate_layer_shell!(State);
 delegate_xdg_decoration!(State);
-delegate_text_input_manager!(State);
 // Smithay stores the seat privately on each child, so check it before creation.
 macro_rules! local_manager {
     ($manager:ty, $global:ty, $handler:ty, $request:ty, $create:path) => {

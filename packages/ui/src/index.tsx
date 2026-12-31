@@ -1,7 +1,7 @@
 import { For, Show, createMemo, createRenderEffect } from "solid-js";
 import { Image, Text, View } from "@pocketjs/framework/solid/components";
 import { getOps } from "@pocketjs/framework/host";
-import { appTexture, desktop, theme } from "@winnerboard/sdk";
+import { accentStyle, appTexture, desktop, theme } from "@winnerboard/sdk";
 
 const symbols = {
   settings: 4, ink: 2,
@@ -15,6 +15,15 @@ export type SymbolName = keyof typeof symbols;
 export function touchStyle() {
   const height = theme()?.touchSize ?? 48;
   return { height, minW: height, radius: Math.min(theme()?.cornerRadius ?? 24, height / 2) };
+}
+
+export function AccentFill(props: { selected: boolean; tint?: boolean; radius?: number }) {
+  // PocketJS retains omitted inline colors. Removing this layer restores the class palette.
+  return (
+    <Show when={accentStyle(props.selected, props.tint)}>
+      {style => <View class="absolute inset-0" style={{ ...style(), hitPass: 1, radius: props.radius ?? touchStyle().radius }} />}
+    </Show>
+  );
 }
 
 function iconStyle(size: number) {
@@ -87,6 +96,7 @@ export function TouchButton(props: { label: string; selected?: boolean; onPress:
         ? "px-3 items-center justify-center bg-slate-700 hover:bg-slate-600 active:bg-teal-800"
         : "px-3 items-center justify-center hover:bg-slate-100 active:bg-teal-100"}
     >
+      <AccentFill selected={!!props.selected} />
       <Text class={props.selected || desktop()?.settings.dark ? "text-sm font-bold text-white" : "text-sm font-bold text-slate-800"}>
         {props.label}
       </Text>
@@ -95,14 +105,14 @@ export function TouchButton(props: { label: string; selected?: boolean; onPress:
 }
 
 export function SelectionMenu(props: {
-  actions: Partial<Record<"copy" | "search" | "note" | "translate" | "explain", () => void>>;
+  actions: Partial<Record<"copy" | "search" | "note" | "translate" | "explain" | "agent", () => void>>;
   onClose: () => void;
   width: number;
   height: number;
   selected?: number;
 }) {
   const rows = createMemo(() => {
-    const buttons = (["copy", "search", "note", "translate", "explain"] as const).flatMap(key => {
+    const buttons = (["copy", "search", "note", "translate", "explain", "agent"] as const).flatMap(key => {
       const onPress = props.actions[key];
       return onPress ? [{ label: key[0].toUpperCase() + key.slice(1), onPress }] : [];
     });

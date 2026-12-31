@@ -267,7 +267,7 @@ pub async fn control(
     socket: UnixDatagram,
     grants: &str,
     mapping: Option<&str>,
-    mut frames: watch::Receiver<Option<BitmapUpdate>>,
+    mut frames: watch::Receiver<Option<crate::DesktopFrame>>,
 ) -> Result<()> {
     let mut caps = BitFlags::empty();
     for grant in grants.split(',') {
@@ -323,7 +323,7 @@ pub async fn control(
                         sender.stop();
                         connected = false;
                     }
-                    input if connected => sender.input(input, caps, mapping, frames.borrow().as_ref()),
+                    input if connected => sender.input(input, caps, mapping, frames.borrow().as_ref().map(|frame| &frame.bitmap)),
                     _ => {}
                 }
             }

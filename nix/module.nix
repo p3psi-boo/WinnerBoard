@@ -10,6 +10,9 @@ let
   inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) native shell;
   rdp = cfg.rdp;
   rdpLaunch = rdp.interactive && rdp.allowLaunch;
+  # Include the headless backend's default 1024x640 primary output.
+  rdpWidth = lib.foldl' (width: screen: width + screen.width) 1024 rdp.extraScreens;
+  rdpHeight = lib.foldl' (height: screen: lib.max height screen.height) 640 rdp.extraScreens;
   credentialPath = lib.types.addCheck (lib.types.strMatching "/[a-zA-Z0-9_+./-]+") (
     path: !builtins.hasContext path && !lib.hasPrefix "/nix/store/" path && builtins.toPath path == path
   );
@@ -36,6 +39,7 @@ let
       allowSystem
       allowAnnotations
       onScreenKeyboard
+      handwriting
       inputMethod
       components
       contacts
@@ -92,6 +96,11 @@ in
     allowSystem = lib.mkEnableOption "system controls";
     allowAnnotations = lib.mkEnableOption "screen annotations";
     onScreenKeyboard = lib.mkEnableOption "the built-in on-screen keyboard";
+    handwriting = lib.mkOption {
+      type = lib.types.nullOr (lib.types.strMatching "/.+");
+      default = null;
+      description = "Offline handwriting program for the built-in keyboard. Reads a PGM image from stdin and returns up to five UTF-8 candidate lines.";
+    };
     inputMethod = lib.mkOption {
       type = lib.types.nullOr lib.types.nonEmptyStr;
       default = null;
@@ -123,14 +132,15 @@ in
           "display"
           "tasks"
           "commands"
+          "selection"
         ]
       );
       default = [ ];
       description = "Agent permissions available for approval. Each connection still requires consent in the UI.";
     };
     xwayland = lib.mkEnableOption "Xwayland in WinnerBoard";
-    qos = lib.mkEnableOption "transient user scopes for the shell and desktop services";
-    allowNetwork = lib.mkEnableOption "Home Assistant network access";
+    qos = lib.mkEnableOption "resource weights for the desktop and limits for scheduled Hub syncs and winnerboard-background jobs";
+    allowNetwork = lib.mkEnableOption "network access for Home Assistant and explicitly authorized widget sources";
     hubConfig = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
@@ -148,6 +158,20 @@ in
         By default, only the first connection receives input grants and reconnects are view-only
       '';
       allowLaunch = lib.mkEnableOption "launching applications listed for the isolated RDP account in interactive mode";
+      extraScreens = lib.mkOption {
+        type = lib.types.listOf (
+          lib.types.submodule {
+            options = {
+              width = lib.mkOption {
+                type = lib.types.addCheck (lib.types.ints.between 320 4096) (width: lib.mod width 2 == 0);
+              };
+              height = lib.mkOption { type = lib.types.ints.between 240 4096; };
+            };
+          }
+        );
+        default = [ ];
+        description = "Interactive RDP screens to the right of the primary display, in order. Online resizing requires AVC and client frame acknowledgements.";
+      };
       port = lib.mkOption {
         type = lib.types.port;
         default = 3389;
@@ -176,20 +200,30 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
+        assertion = cfg.handwriting == null || (cfg.onScreenKeyboard && cfg.inputMethod == null);
+        message = "programs.winnerboard.handwriting requires onScreenKeyboard without an external inputMethod.";
+      }
+      {
         assertion = !rdp.enable || !rdp.interactive || lib.any (grant: grant != "resize") rdp.input;
         message = "programs.winnerboard.rdp.interactive requires keyboard, pointer, touch or pen in rdp.input.";
+      }
+      {
+        assertion =
+          rdp.extraScreens == [ ] || (rdp.interactive && (rdp.avc || !(lib.elem "resize" rdp.input)));
+        message = "programs.winnerboard.rdp.extraScreens requires interactive mode, and resize input also requires AVC.";
+      }
+      {
+        assertion =
+          builtins.length rdp.extraScreens <= 3 && rdpWidth <= 8192 && rdpWidth * rdpHeight <= 3840 * 2400;
+        message = "programs.winnerboard.rdp.extraScreens allows up to 3 extra screens and a desktop at most 8192 pixels wide and 9216000 pixels in area.";
       }
       {
         assertion = builtins.length cfg.cutouts <= 8;
         message = "programs.winnerboard.cutouts accepts at most 8 rectangles.";
       }
       {
-        assertion = !cfg.allowNetwork || cfg.hubConfig != null;
-        message = "programs.winnerboard.allowNetwork requires programs.winnerboard.hubConfig.";
-      }
-      {
-        assertion = !cfg.onScreenKeyboard || cfg.inputMethod == null;
-        message = "programs.winnerboard.onScreenKeyboard and inputMethod are mutually exclusive.";
+        assertion = !cfg.allowNetwork || cfg.hubConfig != null || cfg.components != null;
+        message = "programs.winnerboard.allowNetwork requires hubConfig or components.";
       }
       {
         assertion = (cfg.agentSocket != null) == (cfg.agentPermissions != [ ]);
@@ -252,6 +286,13 @@ in
           "${pkgs.dbus}/bin/dbus-run-session --config-file=${pkgs.dbus}/share/dbus-1/session.conf -- ${native}/bin/winnerboard --headless --rdp --shell ${shell}/share/winnerboard/shell.pkb"
           + lib.optionalString rdp.avc " --rdp-avc"
           + lib.optionalString rdp.interactive " --rdp-session"
+          + lib.optionalString (rdp.extraScreens != [ ]) (
+            lib.concatMapStrings (
+              screen: " --extend ${toString screen.width}x${toString screen.height}"
+            ) rdp.extraScreens
+            + " --rdp-output WB-1"
+            + lib.concatStrings (lib.imap1 (i: _: ",WB-${toString (i + 1)}") rdp.extraScreens)
+          )
           + lib.optionalString rdpLaunch " --allow-launch"
           + lib.optionalString (
             rdp.input != [ ]

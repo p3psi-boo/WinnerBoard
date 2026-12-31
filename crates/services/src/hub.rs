@@ -17,6 +17,13 @@ pub enum Job {
     Toggle(usize),
 }
 
+#[derive(Clone, Copy)]
+enum Request {
+    Refresh,
+    Periodic,
+    Toggle,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -111,7 +118,7 @@ impl Home {
             })
     }
 
-    fn request(&self, base: &Path, entity: &Entity, toggle: bool) -> io::Result<Vec<u8>> {
+    fn request(&self, base: &Path, entity: &Entity, request: Request) -> io::Result<Vec<u8>> {
         if !network_allowed() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -124,7 +131,20 @@ impl Home {
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let mut curl = Command::new("curl");
+        let mut curl = if matches!(request, Request::Periodic)
+            && std::env::var("WINNERBOARD_QOS").as_deref() == Ok("true")
+            && let Ok(exe) = std::env::current_exe()
+            && let wrapper = exe.with_file_name("winnerboard-background")
+            && wrapper
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+        {
+            let mut command = Command::new(wrapper);
+            command.arg("curl");
+            command
+        } else {
+            Command::new("curl")
+        };
         curl.args([
             "-q",
             "--silent",
@@ -142,7 +162,7 @@ impl Home {
             "--write-out",
             "%{http_code}",
         ]);
-        if toggle {
+        if matches!(request, Request::Toggle) {
             let domain = entity.entity_id.split_once('.').unwrap().0;
             curl.args(["--header", "Content-Type: application/json", "--data"])
                 .arg(serde_json::json!({"entity_id":entity.entity_id}).to_string())
@@ -185,6 +205,7 @@ fn run(channel: &UnixDatagram, path: PathBuf, jobs: mpsc::Receiver<Job>) -> io::
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    let mut request = Request::Refresh;
     let mut last: Option<HubData> = None;
     loop {
         if !crate::ALLOW_HUB.load(Ordering::Acquire) {
@@ -226,7 +247,7 @@ fn run(channel: &UnixDatagram, path: PathBuf, jobs: mpsc::Receiver<Job>) -> io::
             // Preserve the configured index of every toggle even when a read fails.
             for entity in &home.entities {
                 let Some(state) = home
-                    .request(base, entity, false)
+                    .request(base, entity, request)
                     .ok()
                     .and_then(|body| serde_json::from_slice::<State>(&body).ok())
                     .filter(|s| s.entity_id == entity.entity_id && valid(&s.state))
@@ -254,6 +275,7 @@ fn run(channel: &UnixDatagram, path: PathBuf, jobs: mpsc::Receiver<Job>) -> io::
             send(channel, Event::Hub(data.clone()))?;
             last = Some(data);
         }
+        request = Request::Refresh;
         loop {
             match jobs.recv_timeout(Duration::from_secs(300)) {
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
@@ -271,12 +293,19 @@ fn run(channel: &UnixDatagram, path: PathBuf, jobs: mpsc::Receiver<Job>) -> io::
                     {
                         continue;
                     }
-                    if home.request(base, &home.entities[index], true).is_err() {
+                    if home
+                        .request(base, &home.entities[index], Request::Toggle)
+                        .is_err()
+                    {
                         send(channel, Event::Error("Could not toggle device".into()))?;
                     }
                     break;
                 }
-                Ok(Job::Refresh) | Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Ok(Job::Refresh) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    request = Request::Periodic;
+                    break;
+                }
             }
         }
     }

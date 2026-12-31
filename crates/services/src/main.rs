@@ -77,14 +77,14 @@ fn main() -> io::Result<()> {
         notifications: notifications.is_some(),
     })?;
     status::start(channel.try_clone()?);
+    let controls = status::start_controls(channel.try_clone()?);
     let components = component_dir.and_then(|path| {
         channel
             .try_clone()
-            .and_then(|events| components::start(path, events))
+            .and_then(|events| components::start(path, events, controls.clone()))
             .inspect_err(|error| eprintln!("Cannot load desktop components: {error}"))
             .ok()
     });
-    let controls = status::start_controls(channel.try_clone()?);
     let system = system::start(channel.try_clone()?)?;
     ALLOW_HUB.store(hub_config.is_some(), Ordering::Release);
     ALLOW_CONTACTS.store(contact_path.is_some(), Ordering::Release);
@@ -103,11 +103,21 @@ fn main() -> io::Result<()> {
         match request? {
             Request::RunWidgets(run) => {
                 if let Some(wake) = &components
-                    && RUN_WIDGETS.swap(run, Ordering::AcqRel) != run
-                    && let Err(error) = wake.send(&[1])
-                    && error.kind() != io::ErrorKind::WouldBlock
+                    && let Err(error) = wake.run(run)
                 {
                     eprintln!("Cannot notify components: {error}");
+                }
+            }
+            Request::DisabledComponents(ids) => {
+                if let Some(wake) = &components {
+                    wake.disable(ids)?;
+                }
+            }
+            Request::PressWidget(press) => {
+                if let Some(components) = &components
+                    && components.press(press).is_err()
+                {
+                    send(Event::Error("Widget busy".into()))?;
                 }
             }
             Request::Revoke(access) => match access {

@@ -13,17 +13,89 @@ use smithay::{
     reexports::{pixman::Image, wayland_server::backend::GlobalId},
     utils::{Logical, Physical, Point, Rectangle, Size, Transform},
 };
-use winnerboard_core::{Action, Display, DisplayId, DisplayKind, WorkspaceId};
+use winnerboard_core::{Action, Display, DisplayConfig, DisplayId, DisplayKind, WorkspaceId};
+
+use winnerboard_session::{OutputKey, SavedOutput};
 
 use crate::{Result, State, display::Backend};
 
+pub(crate) fn frame_interval(output: &Output, limit: i32) -> Duration {
+    Duration::from_secs_f64(1000.0 / f64::from(output.current_mode().unwrap().refresh.min(limit)))
+}
+
 pub fn logical_size(output: &Output) -> Size<i32, Logical> {
-    output
-        .current_transform()
-        .transform_size(output.current_mode().unwrap().size)
+    logical_mode((
+        output.current_mode().unwrap(),
+        output.current_transform(),
+        output.current_scale(),
+    ))
+}
+
+fn logical_mode((mode, transform, scale): (Mode, Transform, Scale)) -> Size<i32, Logical> {
+    transform
+        .transform_size(mode.size)
         .to_f64()
-        .to_logical(output.current_scale().fractional_scale())
+        .to_logical(scale.fractional_scale())
         .to_i32_round()
+}
+
+// Follow shared edges outwards from the primary. A corner alone is not a crossing.
+fn connected(
+    rects: &[Rectangle<i32, Logical>],
+    mask: u16,
+    mut visit: impl FnMut(usize, usize),
+) -> bool {
+    let mut reached = 1u16;
+    while reached != mask {
+        let previous = reached;
+        for (i, r) in rects.iter().enumerate().skip(1) {
+            if mask & !reached & (1 << i) == 0 {
+                continue;
+            }
+            if let Some((j, _)) = rects.iter().enumerate().find(|&(j, other)| {
+                if reached & (1 << j) == 0 {
+                    return false;
+                }
+                let w =
+                    (r.loc.x + r.size.w).min(other.loc.x + other.size.w) - r.loc.x.max(other.loc.x);
+                let h =
+                    (r.loc.y + r.size.h).min(other.loc.y + other.size.h) - r.loc.y.max(other.loc.y);
+                (w == 0 && h > 0) || (h == 0 && w > 0)
+            }) {
+                visit(j, i);
+                reached |= 1 << i;
+            }
+        }
+        if reached == previous {
+            return false;
+        }
+    }
+    true
+}
+
+fn keep_edges(previous: &[Rectangle<i32, Logical>], next: &mut [Rectangle<i32, Logical>]) {
+    connected(previous, (1 << previous.len()) - 1, |parent, child| {
+        let a = previous[parent];
+        let b = previous[child];
+        let from = next[parent];
+        let to = next[child].size;
+        let offset = |delta: i32, old: i32, other: i32, size: i32, target: i32| {
+            if delta == old {
+                size
+            } else if delta == -other {
+                -target
+            } else if delta != 0 && delta + other == old {
+                size - target
+            } else {
+                delta.clamp(1 - target, size - 1)
+            }
+        };
+        next[child].loc = from.loc
+            + Point::from((
+                offset(b.loc.x - a.loc.x, a.size.w, b.size.w, from.size.w, to.w),
+                offset(b.loc.y - a.loc.y, a.size.h, b.size.h, from.size.h, to.h),
+            ));
+    });
 }
 
 pub fn input_position(output: &Output, position: Point<f64, Logical>) -> Point<f64, Logical> {
@@ -47,6 +119,7 @@ pub fn model(output: &Output, id: DisplayId, kind: DisplayKind, workspace: Works
         workspace,
         size: [mode.size.w, mode.size.h],
         logical: [size.w, size.h],
+        position: [output.current_location().x, output.current_location().y],
         usable: [usable.loc.x, usable.loc.y, usable.size.w, usable.size.h],
         scale: (output.current_scale().fractional_scale() * 100.0).round() as u16,
         rotation: output.current_transform().degrees() as u16,
@@ -61,10 +134,13 @@ pub fn mode_config(
     rotation: u16,
     refresh: Option<i32>,
 ) -> Option<(Mode, Transform, Scale)> {
-    if !crate::valid_size((w, h).into())
+    if (!crate::valid_size((w, h).into()) && output.current_mode()?.size != (w, h).into())
         || !(100..=300).contains(&scale)
         || !scale.is_multiple_of(25)
-        || refresh.is_some_and(|r| !(24_000..=120_000).contains(&r))
+        || refresh.is_some_and(|r| {
+            !(24_000..=120_000).contains(&r)
+                && output.current_mode().is_none_or(|mode| mode.refresh != r)
+        })
     {
         return None;
     }
@@ -89,8 +165,6 @@ struct Virtual {
     renderer: PixmanRenderer,
     image: Image<'static, 'static>,
     damage: OutputDamageTracker,
-    next_frame: Instant,
-    pending: bool,
 }
 
 impl Virtual {
@@ -101,8 +175,6 @@ impl Virtual {
             image: renderer.create_buffer(Fourcc::Xrgb8888, (size.w, size.h).into())?,
             damage: OutputDamageTracker::from_output(output),
             renderer,
-            next_frame: Instant::now(),
-            pending: false,
         })
     }
 }
@@ -114,6 +186,10 @@ struct Head {
     global: GlobalId,
     desk: WorkspaceId,
     target: Option<Virtual>,
+    key: Option<OutputKey>,
+    next_frame: Instant,
+    pending: bool,
+    due: bool,
 }
 
 pub(crate) struct LocalDesk<'a> {
@@ -128,17 +204,26 @@ pub(crate) struct LocalDesk<'a> {
 pub struct Extra {
     heads: Vec<Head>,
     next: u32,
+    pub login_monitors: u32,
+    positioned: bool,
+    pub saved: Vec<SavedOutput>,
     pub pending: Option<Action>,
 }
 
 impl Extra {
+    pub fn request_desk_frame(&mut self, id: WorkspaceId) -> bool {
+        let Some(head) = self.heads.iter_mut().find(|head| head.desk == id) else {
+            return false;
+        };
+        head.pending = true;
+        true
+    }
+
     pub fn request_frames(&mut self, visible: bool) {
         for head in &mut self.heads {
-            if let Some(target) = &mut head.target {
-                target.pending = visible;
-                if !visible {
-                    crate::display::clear_scene::<PixmanRenderer>(&head.output);
-                }
+            head.pending = visible || head.kind == DisplayKind::Physical;
+            if !visible && head.target.is_some() {
+                crate::display::clear_scene::<PixmanRenderer>(&head.output);
             }
         }
     }
@@ -146,18 +231,27 @@ impl Extra {
     pub fn deadline(&self) -> Option<Instant> {
         self.heads
             .iter()
-            .filter_map(|h| h.target.as_ref())
-            .filter(|target| target.pending)
-            .map(|target| target.next_frame)
+            .filter(|head| head.pending)
+            .map(|head| head.next_frame)
             .min()
     }
 
-    pub fn physical_refresh(&self) -> Option<i32> {
-        self.heads
-            .iter()
-            .filter(|h| h.kind == DisplayKind::Physical)
-            .filter_map(|h| h.output.current_mode().map(|m| m.refresh))
-            .max()
+    pub fn schedule_frames(&mut self, now: Instant, refresh_limit: i32) -> bool {
+        let mut physical = false;
+        for head in &mut self.heads {
+            head.due = head.pending && now >= head.next_frame;
+            if head.due {
+                head.pending = false;
+                head.next_frame = now + frame_interval(&head.output, refresh_limit);
+                physical |= head.kind == DisplayKind::Physical;
+            }
+        }
+        physical
+    }
+
+    #[cfg(feature = "tty")]
+    pub fn scheduled(&self, id: DisplayId) -> bool {
+        self.heads.iter().any(|head| head.id == id && head.due)
     }
 
     pub fn outputs(&self) -> impl Iterator<Item = (&Output, WorkspaceId)> {
@@ -172,6 +266,16 @@ impl Extra {
         self.heads
             .iter()
             .any(|head| head.desk == id && head.kind == DisplayKind::Physical)
+    }
+
+    fn local(&self, head: &Head) -> bool {
+        head.kind == DisplayKind::Physical || head.id.0 <= self.login_monitors
+    }
+
+    pub fn local_desk(&self, id: WorkspaceId) -> bool {
+        self.heads
+            .iter()
+            .any(|head| head.desk == id && self.local(head))
     }
 
     pub fn output(&self, id: DisplayId) -> Option<&Output> {
@@ -219,7 +323,7 @@ impl State {
             viewport: usable.size,
         })
         .chain(self.extra.heads.iter().filter_map(|head| {
-            if head.kind != DisplayKind::Physical || self.lock.active() {
+            if !self.extra.local(head) || self.lock.active() {
                 return None;
             }
             let viewport = logical_size(&head.output);
@@ -246,33 +350,56 @@ impl State {
             .find(|desk| desk.space.element_location(window).is_some())
     }
 
-    pub(crate) fn clamp_pointer(&self, mut point: Point<f64, Logical>) -> Point<f64, Logical> {
-        let mut desks = self.local_desks();
-        let mut desk = desks.next().unwrap();
-        for next in desks {
-            let edge = f64::from(desk.origin.x + desk.viewport.w);
-            if point.x < edge {
-                break;
-            }
-            if point.x < f64::from(next.origin.x) {
-                // A right-side cutout must not trap relative motion on either screen.
-                if self.seat.get_pointer().unwrap().current_location().x >= f64::from(next.origin.x)
+    pub(crate) fn clamp_pointer(&self, point: Point<f64, Logical>) -> Point<f64, Logical> {
+        // Only bridge a reserved strip when crossing between actual local heads.
+        if !self.lock.active() && !self.extra.heads.is_empty() {
+            let usable = self.usable_area().to_f64();
+            let size = self.output_size().to_f64();
+            if usable.size != size {
+                let current = self.seat.get_pointer().unwrap().current_location();
+                let end = usable.loc + usable.size.to_point();
+                let crossing = |from: f64, to: f64, start: f64, end: f64, limit: f64| {
+                    if from < 0.0 && to >= 0.0 {
+                        to + start
+                    } else if from >= limit && to < limit {
+                        to - (limit - end)
+                    } else if from >= start && to < start {
+                        to - start
+                    } else if from < end && to >= end {
+                        to + limit - end
+                    } else {
+                        to
+                    }
+                };
+                let across = Point::from((
+                    crossing(current.x, point.x, usable.loc.x, end.x, size.w),
+                    crossing(current.y, point.y, usable.loc.y, end.y, size.h),
+                ));
+                if across != point
+                    && usable.contains(current) != usable.contains(across)
+                    && self.local_desk(across).is_some()
                 {
+                    return across;
+                }
+            }
+        }
+        let mut best = point;
+        let mut distance = f64::INFINITY;
+        for desk in self.local_desks() {
+            let origin = desk.origin.to_f64();
+            let end = (desk.origin + desk.viewport.to_point()).to_f64();
+            let x = point.x.clamp(origin.x, end.x.next_down());
+            let y = point.y.clamp(origin.y, end.y.next_down());
+            let cost = (x - point.x).powi(2) + (y - point.y).powi(2);
+            if cost < distance {
+                best = (x, y).into();
+                distance = cost;
+                if cost == 0.0 {
                     break;
                 }
-                point.x += f64::from(next.origin.x) - edge;
             }
-            desk = next;
         }
-        point.x = point.x.clamp(
-            f64::from(desk.origin.x),
-            f64::from(desk.origin.x + desk.viewport.w).next_down(),
-        );
-        point.y = point.y.clamp(
-            f64::from(desk.origin.y),
-            f64::from(desk.origin.y + desk.viewport.h - 1),
-        );
-        point
+        best
     }
 
     pub fn remote_space(&self, id: DisplayId) -> Option<(&Space<Window>, &Output)> {
@@ -302,30 +429,229 @@ impl State {
         id != self.wm.active_id() && !self.extra.has_desk(id) && self.wm.desk_space(id).is_some()
     }
 
-    pub(crate) fn arrange_outputs(&mut self) {
-        let mut x = self.output_size().w;
-        // Keep the pointer's local desktop contiguous even when a virtual head was added first.
+    fn rectangles(&self) -> Vec<Rectangle<i32, Logical>> {
+        std::iter::once(&self.output)
+            .chain(self.extra.outputs().map(|(o, _)| o))
+            .map(|o| Rectangle::new(o.current_location(), logical_size(o)))
+            .collect()
+    }
+
+    fn valid_placement(&self, rects: &[Rectangle<i32, Logical>]) -> bool {
+        if rects.iter().enumerate().any(|(i, rect)| {
+            rect.loc.x.unsigned_abs() > 32768
+                || rect.loc.y.unsigned_abs() > 32768
+                || rects[..i].iter().any(|other| other.overlaps(*rect))
+        }) {
+            return false;
+        }
+        // Local pointers must be able to reach every interactive head along shared edges.
+        let local = self
+            .extra
+            .heads
+            .iter()
+            .enumerate()
+            .fold(1u16, |mask, (i, h)| {
+                mask | (u16::from(self.extra.local(h)) << (i + 1))
+            });
+        connected(rects, local, |_, _| {})
+    }
+
+    fn position_outputs(&self, rects: &[Rectangle<i32, Logical>]) {
+        for (head, rect) in self.extra.heads.iter().zip(&rects[1..]) {
+            if head.output.current_location() != rect.loc {
+                head.output
+                    .change_current_state(None, None, None, Some(rect.loc));
+            }
+        }
+    }
+
+    pub(crate) fn arrange_outputs(&mut self, previous_primary: Option<Size<i32, Logical>>) {
         self.extra
             .heads
             .sort_by_key(|head| head.kind == DisplayKind::Virtual);
-        for (output, _) in self.extra.outputs() {
-            if output.current_location().x != x {
-                output.change_current_state(None, None, None, Some((x, 0).into()));
+        if self.extra.positioned {
+            let mut rects = self.rectangles();
+            if let Some(size) = previous_primary {
+                let mut previous = rects.clone();
+                previous[0].size = size;
+                keep_edges(&previous, &mut rects);
             }
-            x += logical_size(output).w;
+            self.extra.positioned = self.valid_placement(&rects);
+            if self.extra.positioned && previous_primary.is_some() {
+                self.position_outputs(&rects);
+            }
+        }
+        if !self.extra.positioned {
+            let mut x = self.output_size().w;
+            for (output, _) in self.extra.outputs() {
+                if output.current_location() != (x, 0).into() {
+                    output.change_current_state(None, None, None, Some((x, 0).into()));
+                }
+                x += logical_size(output).w;
+            }
         }
         self.recheck_pointer();
     }
 
+    pub(crate) fn saved_outputs(&self) -> Vec<SavedOutput> {
+        let snapshot = |key, output: &Output, workspace| {
+            let mode = output.current_mode().unwrap();
+            SavedOutput {
+                key,
+                workspace,
+                size: [mode.size.w, mode.size.h],
+                position: self.extra.positioned.then(|| {
+                    let loc = output.current_location();
+                    [loc.x, loc.y]
+                }),
+                scale: (output.current_scale().fractional_scale() * 100.).round() as u16,
+                rotation: output.current_transform().degrees() as u16,
+                refresh: mode.refresh,
+            }
+        };
+        let mut saved = vec![snapshot(
+            OutputKey::Primary(self.wm.kind),
+            &self.output,
+            self.wm.active_id(),
+        )];
+        saved.extend(
+            self.extra
+                .heads
+                .iter()
+                .filter_map(|h| Some(snapshot(h.key.clone()?, &h.output, h.desk))),
+        );
+        for prior in &self.extra.saved {
+            if saved.len() >= 16 {
+                break;
+            }
+            if !saved.iter().any(|s| s.key == prior.key)
+                && self.wm.desk_space(prior.workspace).is_some()
+            {
+                saved.push(prior.clone());
+            }
+        }
+        saved
+    }
+
+    pub(crate) fn restore_outputs(
+        &mut self,
+        backend: &mut Backend,
+        extensions: Vec<Size<i32, Physical>>,
+        explicit: [bool; 3],
+        capture: bool,
+    ) -> Result<()> {
+        for (index, size) in extensions.into_iter().enumerate() {
+            self.extend(size, None, Some(OutputKey::Extension(index as u8 + 1)))?;
+        }
+        if self.desktop.rdp_session || self.extra.saved.is_empty() {
+            return Ok(());
+        }
+        // Restored virtual displays must not change the target of an explicit capture grant.
+        if !capture && self.desktop.settings.restore_session {
+            for saved in self.extra.saved.clone() {
+                if matches!(saved.key, OutputKey::Virtual(_))
+                    && self.available_desk(saved.workspace)
+                    && let Err(error) = self.extend(
+                        (saved.size[0], saved.size[1]).into(),
+                        Some(saved.workspace),
+                        Some(saved.key),
+                    )
+                {
+                    eprintln!("Restoring virtual output: {error}");
+                }
+            }
+        }
+        let mut changes = Vec::new();
+        let mut previous = Vec::new();
+        let mut restored = Vec::new();
+        for saved in &self.extra.saved {
+            let (id, output, primary) = if saved.key == OutputKey::Primary(self.wm.kind) {
+                (self.wm.scope.display, &self.output, true)
+            } else if let Some(h) = self
+                .extra
+                .heads
+                .iter()
+                .find(|h| h.key.as_ref() == Some(&saved.key))
+            {
+                (h.id, &h.output, false)
+            } else {
+                continue;
+            };
+            let size = if primary && self.wm.kind == DisplayKind::Virtual && !explicit[0] {
+                saved.size
+            } else {
+                let size = output.current_mode().unwrap().size;
+                [size.w, size.h]
+            };
+            let scale = if primary && explicit[1] {
+                (output.current_scale().fractional_scale() * 100.).round() as u16
+            } else {
+                saved.scale
+            };
+            let rotation = if primary && explicit[2] {
+                output.current_transform().degrees() as u16
+            } else {
+                saved.rotation
+            };
+            let refresh = self.virtual_output(id).is_some().then_some(saved.refresh);
+            if let Some(mode) = mode_config(output, size, scale, rotation, refresh) {
+                if let Some([x, y]) = saved.position
+                    && let Some(old) =
+                        mode_config(output, saved.size, saved.scale, saved.rotation, None)
+                {
+                    previous.push(Rectangle::new((x, y).into(), logical_mode(old)));
+                    restored.push(Rectangle::new((x, y).into(), logical_mode(mode)));
+                }
+                changes.push(DisplayConfig {
+                    id,
+                    size,
+                    scale,
+                    rotation,
+                    refresh,
+                    position: saved.position,
+                });
+            }
+        }
+        if !changes.is_empty() {
+            // Explicit modes override saved sizes, not the edges between those displays.
+            if changes[0].id == self.wm.scope.display && restored.len() == changes.len() {
+                keep_edges(&previous, &mut restored);
+                for (change, rect) in changes.iter_mut().zip(restored) {
+                    change.position = Some([rect.loc.x, rect.loc.y]);
+                }
+            }
+            if self.configure_displays(None, &changes).is_err() {
+                for change in &mut changes {
+                    change.position = None;
+                }
+            }
+            if let Err(error) = self.configure_displays(Some(backend), &changes) {
+                eprintln!("Restoring output layout: {error}");
+            }
+        }
+        Ok(())
+    }
+
     fn attach_output(
         &mut self,
-        desk: WorkspaceId,
+        desk: Option<WorkspaceId>,
         mode: Mode,
         kind: DisplayKind,
+        key: Option<OutputKey>,
     ) -> Result<DisplayId> {
-        if !self.available_desk(desk) || self.extra.heads.len() >= 7 {
+        if self.extra.heads.len() >= 7 || desk.is_some_and(|id| !self.available_desk(id)) {
             return Err("Select an unused desk for this display".into());
         }
+        let saved = self
+            .extra
+            .saved
+            .iter()
+            .find(|s| key.as_ref() == Some(&s.key))
+            .cloned();
+        let preferred = saved
+            .as_ref()
+            .map(|s| s.workspace)
+            .filter(|id| self.available_desk(*id));
         let id = DisplayId(self.extra.next.max(2));
         let output = Output::new(
             format!("WB-{}", id.0),
@@ -337,10 +663,38 @@ impl State {
             },
         );
         output.set_preferred(mode);
-        output.change_current_state(Some(mode), None, None, None);
+        let right = self
+            .extra
+            .outputs()
+            .fold(self.output_size().w, |x, (o, _)| {
+                x.max(o.current_location().x + logical_size(o).w)
+            });
+        output.change_current_state(Some(mode), None, None, Some((right, 0).into()));
         let target = (kind == DisplayKind::Virtual)
             .then(|| Virtual::new(&output))
             .transpose()?;
+        let desk = match desk.or(preferred) {
+            Some(id) => id,
+            None => self.spare_desk()?,
+        };
+        if kind == DisplayKind::Physical
+            && let Some(saved) = &saved
+            && let Some((_, transform, scale)) = mode_config(
+                &output,
+                [mode.size.w, mode.size.h],
+                saved.scale,
+                saved.rotation,
+                None,
+            )
+        {
+            output.change_current_state(
+                None,
+                Some(transform),
+                Some(scale),
+                saved.position.map(|[x, y]| (x, y).into()),
+            );
+            self.extra.positioned |= saved.position.is_some();
+        }
         let global = output.create_global::<State>(&self.handle);
         self.wm.bind_desk(desk, Some(&output));
         self.extra.heads.push(Head {
@@ -350,9 +704,13 @@ impl State {
             global,
             desk,
             target,
+            key,
+            next_frame: Instant::now(),
+            pending: true,
+            due: false,
         });
         self.extra.next = id.0 + 1;
-        self.arrange_outputs();
+        self.arrange_outputs(None);
         self.redraw = true;
         Ok(id)
     }
@@ -361,14 +719,11 @@ impl State {
         &mut self,
         size: Size<i32, Physical>,
         desk: Option<WorkspaceId>,
+        key: Option<OutputKey>,
     ) -> Result<DisplayId> {
         if !crate::valid_size(size) {
             return Err("Invalid virtual display size".into());
         }
-        let desk = match desk {
-            Some(id) => id,
-            None => self.spare_desk()?,
-        };
         self.attach_output(
             desk,
             Mode {
@@ -376,6 +731,7 @@ impl State {
                 refresh: 60_000,
             },
             DisplayKind::Virtual,
+            key,
         )
     }
 
@@ -388,24 +744,30 @@ impl State {
         {
             return Ok(*id);
         }
-        let id = self.wm.add_desk(String::new()).ok_or("No unused desk")?;
-        self.save_settings();
-        Ok(id)
+        self.wm
+            .add_desk(String::new())
+            .ok_or_else(|| "No unused desk".into())
     }
 
     #[cfg(feature = "tty")]
-    pub fn attach_physical(&mut self, mode: Mode) -> Option<DisplayId> {
-        let desk = self.spare_desk().ok()?;
-        self.attach_output(desk, mode, DisplayKind::Physical).ok()
+    pub fn attach_physical(&mut self, mode: Mode, connector: String) -> Option<DisplayId> {
+        self.attach_output(
+            None,
+            mode,
+            DisplayKind::Physical,
+            Some(OutputKey::Connector(connector)),
+        )
+        .ok()
     }
 
     #[cfg(feature = "tty")]
     pub fn detach_physical(&mut self, id: DisplayId) {
+        self.extra.saved = self.saved_outputs();
         self.remove_output(id, false);
     }
 
     fn unbind_desk(&mut self, desk: WorkspaceId) {
-        if self.extra.physical_desk(desk) {
+        if self.extra.local_desk(desk) {
             self.cancel_touches();
             if self
                 .focused_window_id()
@@ -433,14 +795,24 @@ impl State {
         }
         self.unbind_desk(self.extra.heads[index].desk);
         let head = self.extra.heads.remove(index);
+        if virtual_only {
+            self.extra
+                .saved
+                .retain(|s| Some(&s.key) != head.key.as_ref());
+        }
         self.capture.stop_for(&head.output);
         self.lock.remove_output(&head.output);
         self.handle.remove_global::<Self>(head.global);
-        self.arrange_outputs();
+        self.arrange_outputs(None);
         self.redraw = true;
     }
 
     pub fn display_action(&mut self, action: Action) {
+        if self.extra.login_monitors > 0 {
+            self.desktop.message = Some("Remote displays are managed by the RDP client".into());
+            self.wm.changed = true;
+            return;
+        }
         self.extra.pending = Some(action);
     }
 
@@ -452,18 +824,23 @@ impl State {
             Action::CreateDisplay {
                 workspace,
                 size: [w, h],
-            } => self.extend((w, h).into(), Some(workspace)).map(|_| ()),
+            } => {
+                let key = (1..=7).map(OutputKey::Virtual).find(|k| {
+                    !self.extra.heads.iter().any(|h| h.key.as_ref() == Some(k))
+                        && !self.extra.saved.iter().any(|s| s.key == *k)
+                });
+                key.ok_or_else(|| "No free virtual output".into())
+                    .and_then(|k| {
+                        self.extend((w, h).into(), Some(workspace), Some(k))
+                            .map(|_| ())
+                    })
+            }
             Action::RemoveDisplay(id) => {
                 self.remove_output(id, true);
                 Ok(())
             }
-            Action::SetDisplay {
-                id,
-                size,
-                scale,
-                rotation,
-                refresh,
-            } => self.change_display(backend, id, size, scale, rotation, refresh),
+            Action::SetDisplay(change) => self.configure_displays(Some(backend), &[change]),
+            Action::ConfigureDisplays(changes) => self.configure_displays(Some(backend), &changes),
             Action::AssignDisplay { id, workspace } if self.available_desk(workspace) => {
                 let Some(output) = self.extra.output(id).cloned() else {
                     return;
@@ -491,104 +868,176 @@ impl State {
         if let Err(error) = result {
             self.desktop.message = Some(error.to_string());
             self.wm.changed = true;
+        } else {
+            self.save_settings();
         }
     }
 
-    pub fn change_display(
+    pub(crate) fn configure_displays(
         &mut self,
-        backend: &mut Backend,
-        id: DisplayId,
-        size: [i32; 2],
-        scale: u16,
-        rotation: u16,
-        refresh: Option<i32>,
+        backend: Option<&mut Backend>,
+        changes: &[DisplayConfig],
     ) -> Result<()> {
-        if self.lock.active() {
-            return Err("Unsupported display mode".into());
+        if self.lock.active()
+            || self.extra.login_monitors > 0
+                && !self.remote.as_ref().is_some_and(|r| r.changing_monitors)
+            || changes.is_empty()
+            || changes.len() > self.extra.heads.len() + 1
+        {
+            return Err("Display configuration unavailable".into());
         }
-        let output = if id == self.wm.scope.display {
-            &self.output
-        } else {
-            self.extra.output(id).ok_or("Unknown output")?
-        };
-        let (mode, transform, scale) = mode_config(output, size, scale, rotation, refresh)
-            .ok_or("Unsupported display mode")?;
-        let size = mode.size;
-        if id == self.wm.scope.display {
-            self.decide(false);
-            if mode != self.output.current_mode().unwrap() {
-                backend.resize_virtual(self, mode)?;
+        let mut rects = self.rectangles();
+        let mut plan = Vec::with_capacity(changes.len());
+        let mut moved = false;
+        for (
+            i,
+            &DisplayConfig {
+                id,
+                size,
+                scale,
+                rotation,
+                refresh,
+                position,
+            },
+        ) in changes.iter().enumerate()
+        {
+            if changes[..i].iter().any(|other| other.id == id) {
+                return Err("Duplicate output".into());
             }
-            self.cancel_touches();
-            self.discard_output(&self.output.clone());
-            let previous = self.output.current_transform();
-            self.output
-                .change_current_state(None, Some(transform), Some(scale), None);
-            if previous.transform_size(size) != transform.transform_size(size) {
-                self.capture.resize_main(&self.output, size);
+            let (index, output) = if id == self.wm.scope.display {
+                (0, &self.output)
+            } else {
+                let i = self
+                    .extra
+                    .heads
+                    .iter()
+                    .position(|h| h.id == id)
+                    .ok_or("Unknown output")?;
+                (i + 1, &self.extra.heads[i].output)
+            };
+            let (mode, transform, scale) = mode_config(output, size, scale, rotation, refresh)
+                .ok_or("Unsupported display mode")?;
+            let previous = output.current_mode().unwrap();
+            if previous != mode && self.virtual_output(id).is_none() {
+                return Err("Only virtual outputs support mode changes".into());
             }
-            self.scale_changed();
-            self.panel_clip = None;
-            self.arrange_layers();
-            self.wm.resize(&self.output, None);
-        } else {
-            let head = self
-                .extra
-                .heads
-                .iter_mut()
-                .find(|h| h.id == id)
-                .ok_or("Unknown output")?;
-            let previous = head.output.current_mode().unwrap();
-            let previous_transform = head.output.current_transform();
-            if mode != previous {
-                let target = head.target.as_mut().ok_or("Not a virtual display")?;
-                if size != previous.size {
-                    target.image = target
-                        .renderer
-                        .create_buffer(Fourcc::Xrgb8888, (size.w, size.h).into())?;
+            if let Some([x, y]) = position {
+                if x.unsigned_abs() > 32768 || y.unsigned_abs() > 32768 {
+                    return Err("Invalid display position".into());
                 }
-                target.next_frame = Instant::now();
-                head.output.delete_mode(previous);
-                head.output.set_preferred(mode);
+                moved |= rects[index].loc != (x, y).into();
+                rects[index].loc = (x, y).into();
             }
-            head.output.change_current_state(
+            rects[index].size = logical_mode((mode, transform, scale));
+            if mode != previous
+                || transform != output.current_transform()
+                || scale.fractional_scale() != output.current_scale().fractional_scale()
+            {
+                plan.push((index, output.clone(), mode, transform, scale));
+            }
+        }
+        if !moved && self.extra.positioned && !plan.is_empty() && self.extra.login_monitors == 0 {
+            keep_edges(&self.rectangles(), &mut rects);
+            moved = true;
+        }
+        if moved || self.extra.login_monitors > 0 {
+            let origin = rects[0].loc;
+            for rect in &mut rects {
+                rect.loc -= origin;
+            }
+            if !self.valid_placement(&rects) {
+                return Err("Displays overlap or a local display is unreachable".into());
+            }
+        }
+        let Some(backend) = backend else {
+            return Ok(());
+        };
+        if !moved && plan.is_empty() {
+            return Ok(());
+        }
+        // Stage all fallible allocations before publishing any mode, layout or capture change.
+        let mut images = Vec::new();
+        for &(index, ref output, mode, _, _) in &plan {
+            if index != 0 && mode.size != output.current_mode().unwrap().size {
+                let target = self.extra.heads[index - 1].target.as_mut().unwrap();
+                images.push((
+                    index,
+                    target
+                        .renderer
+                        .create_buffer(Fourcc::Xrgb8888, (mode.size.w, mode.size.h).into())?,
+                ));
+            }
+        }
+        if let Some((_, _, mode, _, _)) = plan.iter().find(|(index, ..)| *index == 0)
+            && mode.size != self.output.current_mode().unwrap().size
+        {
+            backend.resize_virtual(mode.size)?;
+        }
+        self.decide(false);
+        self.cancel_touches();
+        for (index, image) in images {
+            self.extra.heads[index - 1].target.as_mut().unwrap().image = image;
+        }
+        if moved {
+            self.extra.positioned = true;
+            self.position_outputs(&rects);
+        }
+        for (index, output, mode, transform, scale) in plan {
+            let previous = output.current_mode().unwrap();
+            let rotated = output.current_transform().transform_size(previous.size);
+            self.discard_output(&output);
+            if mode != previous {
+                output.delete_mode(previous);
+                output.set_preferred(mode);
+            }
+            output.change_current_state(
                 (mode != previous).then_some(mode),
                 Some(transform),
                 Some(scale),
                 None,
             );
-            if size != previous.size
-                || previous_transform.transform_size(size) != transform.transform_size(size)
-            {
-                self.capture.resize_for(&head.output, size);
+            if rotated != transform.transform_size(mode.size) {
+                if index == 0 {
+                    self.capture.resize_main(&output, mode.size);
+                } else {
+                    self.capture.resize_for(&output, mode.size);
+                }
             }
-            self.lock.resize_extra(&head.output);
-            self.wm.bind_desk(head.desk, Some(&head.output));
+            if index == 0 {
+                self.lock.resize(self.output_size().to_physical(1));
+                self.panel_clip = None;
+                self.arrange_layers();
+                self.wm.resize(&output, None);
+            } else {
+                let head = &mut self.extra.heads[index - 1];
+                head.next_frame = Instant::now();
+                if let Some(target) = &mut head.target {
+                    target.damage = OutputDamageTracker::from_output(&output);
+                }
+                self.lock.resize_extra(&output);
+                self.wm.bind_desk(head.desk, Some(&output));
+            }
         }
-        self.arrange_outputs();
+        self.arrange_outputs(None);
+        self.scale_changed();
         self.redraw = true;
         self.wm.changed = true;
         Ok(())
     }
 
-    pub fn draw_extra(&mut self, now: Instant, time: Duration, refresh_limit: i32) -> Result<()> {
+    pub fn draw_extra(&mut self, time: Duration) -> Result<()> {
         if self.lock.active() {
-            self.extra.request_frames(false);
             return Ok(());
         }
         for index in 0..self.extra.heads.len() {
             let head = &mut self.extra.heads[index];
-            if let Some(mut target) = head
-                .target
-                .take_if(|target| target.pending && now >= target.next_frame)
-            {
+            if !head.due {
+                continue;
+            }
+            if let Some(mut target) = head.target.take() {
                 let output = head.output.clone();
                 let desk = head.desk;
-                let mode = output.current_mode().unwrap();
-                target.pending = false;
-                target.next_frame = now
-                    + Duration::from_secs_f64(1000.0 / f64::from(mode.refresh.min(refresh_limit)));
-                let size = mode.size;
+                let size = output.current_mode().unwrap().size;
                 let renderer = &mut target.renderer;
                 let mut buffer = renderer.bind(&mut target.image)?;
                 let result = crate::display::render_desk(
@@ -620,10 +1069,11 @@ impl State {
                     }
                 }
                 self.virtual_frame(&output, &result.states, result.damage.is_some(), time);
-                target.pending = crate::animation::moving(&output);
                 drop(buffer);
                 self.extra.heads[index].target = Some(target);
             }
+            let head = &mut self.extra.heads[index];
+            head.pending |= crate::animation::moving(&head.output);
         }
         Ok(())
     }

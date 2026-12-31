@@ -21,15 +21,15 @@ use smithay::{
     utils::Transform as Rotation,
 };
 
-use crate::{State, display::Backend, outputs::mode_config};
-use winnerboard_core::{DisplayId, DisplayKind};
+use crate::{State, display::Backend};
+use winnerboard_core::{DisplayConfig, DisplayId};
 
 #[derive(Default)]
 pub struct OutputManagement {
     serial: u32,
     bindings: Vec<Binding>,
     outputs: Vec<Snapshot>,
-    pending: Vec<(Config, u32, Change)>,
+    pending: Vec<(Config, u32, Vec<DisplayConfig>)>,
 }
 
 #[derive(PartialEq)]
@@ -41,17 +41,10 @@ struct Snapshot {
     rotation: u16,
 }
 
-struct Change {
-    id: DisplayId,
-    size: [i32; 2],
-    scale: u16,
-    rotation: u16,
-    refresh: Option<i32>,
-}
-
 struct Binding {
     manager: Manager,
     heads: Vec<Published>,
+    retired: Vec<ObjectId>,
 }
 
 struct Published {
@@ -81,7 +74,7 @@ struct HeadDraft {
 impl OutputManagement {
     pub fn new(handle: &DisplayHandle, headless: bool) -> Self {
         if headless {
-            handle.create_global::<State, Manager, _>(1, ());
+            handle.create_global::<State, Manager, _>(3, ());
         }
         Self {
             serial: 1,
@@ -99,14 +92,16 @@ impl Binding {
         serial: u32,
     ) -> Option<()> {
         let client = self.manager.client()?;
+        let version = self.manager.version();
         self.heads.retain(|published| {
             if outputs.iter().any(|o| o.output == published.output) {
                 return true;
             }
             published.mode.finished();
             published.head.finished();
-            for id in [published.mode.id(), published.head.id()] {
-                let _ = display.backend_handle().destroy_object::<State>(&id);
+            if version < 3 {
+                self.retired
+                    .extend([published.mode.id(), published.head.id()]);
             }
             false
         });
@@ -120,21 +115,26 @@ impl Binding {
                 if let Some(p) = self.heads.iter_mut().find(|p| p.output == current.output) {
                     if previous?.mode != current.mode {
                         let mode = client
-                            .create_resource::<OutputMode, _, State>(display, 1, ())
+                            .create_resource::<OutputMode, _, State>(display, version, ())
                             .ok()?;
                         retired = Some(std::mem::replace(&mut p.mode, mode));
                     }
                     p
                 } else {
                     let head = client
-                        .create_resource::<Head, _, State>(display, 1, ())
+                        .create_resource::<Head, _, State>(display, version, ())
                         .ok()?;
                     let mode = client
-                        .create_resource::<OutputMode, _, State>(display, 1, ())
+                        .create_resource::<OutputMode, _, State>(display, version, ())
                         .ok()?;
                     self.manager.head(&head);
                     head.name(current.output.name());
                     head.description(current.output.description());
+                    if version >= 2 {
+                        let properties = current.output.physical_properties();
+                        head.make(properties.make);
+                        head.model(properties.model);
+                    }
                     head.enabled(1);
                     self.heads.push(Published {
                         output: current.output.clone(),
@@ -153,7 +153,9 @@ impl Binding {
                 published.head.current_mode(&published.mode);
                 if let Some(mode) = retired {
                     mode.finished();
-                    let _ = display.backend_handle().destroy_object::<State>(&mode.id());
+                    if version < 3 {
+                        self.retired.push(mode.id());
+                    }
                 }
             }
             if previous.is_none_or(|o| o.position != current.position) {
@@ -214,26 +216,17 @@ impl State {
             return;
         }
         self.sync_output_management();
-        for (config, serial, change) in std::mem::take(&mut self.output_management.pending) {
+        for (config, serial, changes) in std::mem::take(&mut self.output_management.pending) {
             if !config.is_alive() {
                 continue;
             }
             if serial != self.output_management.serial {
                 config.cancelled();
-            } else if self
-                .change_display(
-                    backend,
-                    change.id,
-                    change.size,
-                    change.scale,
-                    change.rotation,
-                    change.refresh,
-                )
-                .is_err()
-            {
+            } else if self.configure_displays(Some(backend), &changes).is_err() {
                 config.failed();
             } else {
                 config.succeeded();
+                self.save_settings();
                 self.sync_output_management();
             }
         }
@@ -260,6 +253,7 @@ impl GlobalDispatch<Manager, ()> for State {
         let mut binding = Binding {
             manager: init.init(resource, ()),
             heads: Vec::new(),
+            retired: Vec::new(),
         };
         if binding
             .publish(display, &[], &management.outputs, management.serial)
@@ -277,11 +271,24 @@ impl Dispatch<Manager, ()> for State {
         manager: &Manager,
         request: manager::Request,
         _: &(),
-        _: &DisplayHandle,
+        display: &DisplayHandle,
         init: &mut DataInit<'_, Self>,
     ) {
         match request {
             manager::Request::CreateConfiguration { id, serial } => {
+                // Versions 1 and 2 lack release. A fresh serial acknowledges the preceding
+                // finished events; reusing server IDs before then breaks queued clients.
+                if serial == state.output_management.serial
+                    && let Some(binding) = state
+                        .output_management
+                        .bindings
+                        .iter_mut()
+                        .find(|b| b.manager == *manager)
+                {
+                    for id in binding.retired.drain(..) {
+                        let _ = display.backend_handle().destroy_object::<State>(&id);
+                    }
+                }
                 init.init(
                     id,
                     Mutex::new(Draft {
@@ -384,7 +391,7 @@ impl Dispatch<Config, Mutex<Draft>> for State {
             config.failed();
             return;
         }
-        let mut change = None;
+        let mut changes = Vec::new();
         for published in &binding.heads {
             let Some(h) = draft.heads.iter().find(|h| h.head == published.head) else {
                 config.post_error(Error::UnconfiguredHead, "missing output head");
@@ -395,28 +402,17 @@ impl Dispatch<Config, Mutex<Draft>> for State {
                 .iter()
                 .find(|o| o.output == published.output)
                 .unwrap();
-            if h.position
-                .is_some_and(|position| position != current.position)
-            {
-                config.failed();
-                return;
-            }
+            let position = h.position.filter(|&p| p != current.position);
             let old = [current.mode.size.w, current.mode.size.h];
             let size = h.size.unwrap_or(old);
             let scale = h.scale.unwrap_or(current.scale);
             let rotation = h.rotation.unwrap_or(current.rotation);
             let mode_changed = size != old || h.refresh.is_some_and(|r| r != current.mode.refresh);
-            if !mode_changed && (scale, rotation) == (current.scale, current.rotation) {
-                continue;
-            }
-            if change.is_some()
-                || (mode_changed
-                    && current.output == state.output
-                    && state.wm.kind != DisplayKind::Virtual)
-                || mode_config(&current.output, size, scale, rotation, h.refresh).is_none()
+            if position.is_none()
+                && !mode_changed
+                && (scale, rotation) == (current.scale, current.rotation)
             {
-                config.failed();
-                return;
+                continue;
             }
             let Some(id) = current
                 .output
@@ -427,18 +423,21 @@ impl Dispatch<Config, Mutex<Draft>> for State {
                 config.failed();
                 return;
             };
-            change = Some(Change {
+            changes.push(DisplayConfig {
                 id: DisplayId(id),
                 size,
                 scale,
                 rotation,
                 refresh: h.refresh,
+                position: position.map(Into::into),
             });
         }
-        if let Some(change) = change.filter(|_| !test) {
+        if !test && !changes.is_empty() {
             management
                 .pending
-                .push((config.clone(), draft.serial, change));
+                .push((config.clone(), draft.serial, changes));
+        } else if !changes.is_empty() && state.configure_displays(None, &changes).is_err() {
+            config.failed();
         } else {
             config.succeeded();
         }

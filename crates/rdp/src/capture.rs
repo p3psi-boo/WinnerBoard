@@ -41,15 +41,32 @@ use wayland_protocols::ext::{
 #[derive(Default)]
 struct Capture {
     outputs: Vec<(WlOutput, String, bool)>,
+    screens: Vec<Screen>,
+    resizable: bool,
+    resized: bool,
+}
+
+struct Screen {
+    session: Session,
+    authorized: Option<[u16; 2]>,
+    pending_size: Option<(u32, u32)>,
     size: Option<(u32, u32)>,
+    buffer: Option<(WlBuffer, File)>,
+    frame: Option<CaptureFrame>,
+    pixels: Vec<u8>,
     xrgb: bool,
     configured: bool,
     ready: bool,
+    rejected: bool,
     stopped: bool,
     failed: bool,
 }
 
-pub fn run(tx: watch::Sender<Option<BitmapUpdate>>) -> Result<(), Box<dyn Error>> {
+pub fn run(
+    tx: watch::Sender<Option<crate::DesktopFrame>>,
+    mut monitors: Vec<[u16; 2]>,
+    resizable: bool,
+) -> Result<(), Box<dyn Error>> {
     if env::var_os("WAYLAND_SOCKET").as_deref() != Some("0".as_ref()) {
         return Err("expected WinnerBoard --capture-client".into());
     }
@@ -65,7 +82,7 @@ pub fn run(tx: watch::Sender<Option<BitmapUpdate>>) -> Result<(), Box<dyn Error>
     let shm: WlShm = globals.bind(&qh, 1..=1, ())?;
     let requested = match env::var("WINNERBOARD_RDP_OUTPUT") {
         Ok(name) => name,
-        Err(env::VarError::NotPresent) => "WB-1".into(),
+        Err(env::VarError::NotPresent) if monitors.is_empty() => "WB-1".into(),
         Err(error) => return Err(error.into()),
     };
     let mut state = Capture::default();
@@ -79,83 +96,186 @@ pub fn run(tx: watch::Sender<Option<BitmapUpdate>>) -> Result<(), Box<dyn Error>
         }
     }
     queue.roundtrip(&mut state)?;
-    let (output, _, _) = state
-        .outputs
-        .iter()
-        .find(|(_, name, supported)| *supported && *name == requested && !name.is_empty())
-        .ok_or_else(|| format!("unsupported or missing WinnerBoard output: {requested}"))?;
-    let source = outputs.create_source(output, &qh, ());
-    let session = manager.create_session(&source, Options::empty(), &qh, ());
-    source.destroy();
+    let multi = !monitors.is_empty();
+    state.resizable = multi && resizable;
+    let names = if multi {
+        requested.split(',').collect::<Vec<_>>()
+    } else {
+        vec![requested.as_str()]
+    };
+    if multi
+        && (names.len() != monitors.len()
+            || names
+                .iter()
+                .enumerate()
+                .any(|(i, name)| *name != format!("WB-{}", i + 1)))
+    {
+        return Err("invalid WinnerBoard monitor outputs".into());
+    }
+    let mut selected = Vec::new();
+    for name in names {
+        let mut matches = state
+            .outputs
+            .iter()
+            .filter(|(_, candidate, _)| candidate == name && !name.is_empty());
+        let Some((output, _, true)) = matches.next() else {
+            return Err(format!("unsupported or missing WinnerBoard output: {name}").into());
+        };
+        if matches.next().is_some() {
+            return Err(format!("ambiguous WinnerBoard output: {name}").into());
+        }
+        selected.push(output);
+    }
+    for (index, output) in selected.into_iter().enumerate() {
+        let source = outputs.create_source(output, &qh, ());
+        let session = manager.create_session(&source, Options::empty(), &qh, index);
+        source.destroy();
+        state.screens.push(Screen {
+            session,
+            authorized: monitors.get(index).copied(),
+            pending_size: None,
+            size: None,
+            buffer: None,
+            frame: None,
+            pixels: Vec::new(),
+            xrgb: false,
+            configured: false,
+            ready: false,
+            rejected: false,
+            stopped: false,
+            failed: false,
+        });
+    }
     for (output, _, _) in state.outputs.drain(..) {
         output.release();
     }
     outputs.destroy();
     manager.destroy();
 
-    while !state.stopped {
-        while !state.configured && !state.stopped {
-            queue.blocking_dispatch(&mut state)?;
+    loop {
+        queue.blocking_dispatch(&mut state)?;
+        // One compositor transaction can span several Wayland reads.
+        if state.resized {
+            queue.roundtrip(&mut state)?;
+            state.resized = false;
+            for (screen, monitor) in state.screens.iter().zip(&mut monitors) {
+                let (w, h) = screen.size.ok_or("missing WinnerBoard output size")?;
+                *monitor = [w.try_into()?, h.try_into()?];
+            }
         }
-        if state.stopped {
-            break;
-        }
-        let Some((width @ 320..=4096, height @ 240..=4096)) = state.size.take() else {
-            return Err("invalid WinnerBoard output size".into());
+        let layout = if multi {
+            Some(
+                winnerboard_core::rdp_desktop_size(&monitors)
+                    .ok_or("invalid WinnerBoard monitor layout")?,
+            )
+        } else {
+            None
         };
-        if !state.xrgb {
-            return Err("capture requires Xrgb8888".into());
-        }
-        state.xrgb = false;
-        state.configured = false;
-        let stride = width * 4;
-        let len = stride * height;
-        let file = File::from(memfd_create("winnerboard-rdp", MemfdFlags::CLOEXEC)?);
-        file.set_len(len.into())?;
-        let pool = shm.create_pool(file.as_fd(), len as i32, &qh, ());
-        let buffer = pool.create_buffer(
-            0,
-            width as i32,
-            height as i32,
-            stride as i32,
-            Format::Xrgb8888,
-            &qh,
-            (),
-        );
-        pool.destroy();
-
-        while !state.configured && !state.stopped {
-            let frame = session.create_frame(&qh, ());
-            frame.attach_buffer(&buffer);
+        let mut changed = false;
+        for (index, screen) in state.screens.iter_mut().enumerate() {
+            if screen.failed || (multi && screen.stopped) {
+                return Err(format!(
+                    "WinnerBoard capture failed or stopped on output {}",
+                    index + 1
+                )
+                .into());
+            }
+            if screen.stopped {
+                if let Some(frame) = screen.frame.take() {
+                    frame.destroy();
+                }
+                if let Some((buffer, _)) = screen.buffer.take() {
+                    buffer.destroy();
+                }
+                screen.session.destroy();
+                connection.flush()?;
+                return Ok(());
+            }
+            if screen.ready {
+                screen.ready = false;
+                if let Some(frame) = screen.frame.take() {
+                    frame.destroy();
+                }
+            } else if screen.frame.is_some() || !screen.configured {
+                continue;
+            }
+            let Some((width @ 320..=4096, height @ 240..=4096)) = screen.size else {
+                return Err("invalid WinnerBoard output size".into());
+            };
+            let stride = width * 4;
+            let len = stride * height;
+            if screen.configured {
+                screen.configured = false;
+                if let Some((buffer, _)) = screen.buffer.take() {
+                    buffer.destroy();
+                }
+                let file = File::from(memfd_create("winnerboard-rdp", MemfdFlags::CLOEXEC)?);
+                file.set_len(len.into())?;
+                let pool = shm.create_pool(file.as_fd(), len as i32, &qh, ());
+                let buffer = pool.create_buffer(
+                    0,
+                    width as i32,
+                    height as i32,
+                    stride as i32,
+                    Format::Xrgb8888,
+                    &qh,
+                    (),
+                );
+                pool.destroy();
+                screen.buffer = Some((buffer, file));
+            } else if !screen.rejected {
+                let (_, file) = screen.buffer.as_ref().unwrap();
+                screen.pixels.resize(len as usize, 0);
+                file.read_exact_at(&mut screen.pixels, 0)?;
+                changed = true;
+            }
+            screen.rejected = false;
+            let frame = screen.session.create_frame(&qh, index);
+            frame.attach_buffer(&screen.buffer.as_ref().unwrap().0);
             frame.damage_buffer(0, 0, width as i32, height as i32);
             frame.capture();
-            state.ready = false;
-            while !state.ready && !state.stopped && !state.failed {
-                queue.blocking_dispatch(&mut state)?;
-            }
-            frame.destroy();
-            if state.failed {
-                return Err("WinnerBoard frame capture failed".into());
-            }
-            if !state.stopped && !state.configured {
-                let mut pixels = vec![0; len as usize];
-                file.read_exact_at(&mut pixels, 0)?;
-                tx.send_replace(Some(BitmapUpdate {
-                    x: 0,
-                    y: 0,
-                    width: (width as u16).try_into()?,
-                    height: (height as u16).try_into()?,
-                    stride: (stride as usize).try_into()?,
-                    format: PixelFormat::BgrX32,
-                    data: pixels.into(),
-                }));
-            }
+            screen.frame = Some(frame);
         }
-        buffer.destroy();
+        if !changed || state.screens.iter().any(|screen| screen.pixels.is_empty()) {
+            continue;
+        }
+        let (width, height, pixels) = if let Some([width, height]) = layout {
+            let stride = usize::from(width) * 4;
+            let mut pixels = vec![0; stride * usize::from(height)];
+            let mut x = 0;
+            for (screen, [w, _]) in state.screens.iter().zip(&monitors) {
+                let bytes = usize::from(*w) * 4;
+                for (dst, src) in pixels
+                    .chunks_exact_mut(stride)
+                    .zip(screen.pixels.chunks_exact(bytes))
+                {
+                    dst[x..x + bytes].copy_from_slice(src);
+                }
+                x += bytes;
+            }
+            (width, height, pixels)
+        } else {
+            let screen = &mut state.screens[0];
+            let (width, height) = screen.size.unwrap();
+            (
+                width as u16,
+                height as u16,
+                std::mem::take(&mut screen.pixels),
+            )
+        };
+        tx.send_replace(Some(crate::DesktopFrame {
+            monitors: monitors.clone(),
+            bitmap: BitmapUpdate {
+                x: 0,
+                y: 0,
+                width: width.try_into()?,
+                height: height.try_into()?,
+                stride: (usize::from(width) * 4).try_into()?,
+                format: PixelFormat::BgrX32,
+                data: pixels.into(),
+            },
+        }));
     }
-    session.destroy();
-    connection.flush()?;
-    Ok(())
 }
 
 impl Dispatch<WlOutput, u32> for Capture {
@@ -182,41 +302,64 @@ impl Dispatch<WlOutput, u32> for Capture {
     }
 }
 
-impl Dispatch<Session, ()> for Capture {
+impl Dispatch<Session, usize> for Capture {
     fn event(
         state: &mut Self,
         _: &Session,
         event: session::Event,
-        _: &(),
+        index: &usize,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let screen = &mut state.screens[*index];
         match event {
-            session::Event::BufferSize { width, height } => state.size = Some((width, height)),
+            session::Event::BufferSize { width, height } => {
+                if let Some([w, h]) = screen.authorized
+                    && (!state.resizable || screen.size.is_none())
+                {
+                    screen.failed |= (width, height) != (u32::from(w), u32::from(h));
+                }
+                screen.pending_size = Some((width, height));
+            }
             session::Event::ShmFormat {
                 format: WEnum::Value(Format::Xrgb8888),
-            } => state.xrgb = true,
-            session::Event::Done => state.configured = true,
-            session::Event::Stopped => state.stopped = true,
+            } => screen.xrgb = true,
+            session::Event::Done => {
+                screen.failed |= !screen.xrgb || screen.pending_size.is_none();
+                screen.xrgb = false;
+                if screen.size != screen.pending_size {
+                    state.resized |= state.resizable && screen.size.is_some();
+                    screen.pixels.clear();
+                    screen.configured = true;
+                }
+                screen.size = screen.pending_size.take();
+                screen.configured |= screen.authorized.is_none();
+            }
+            session::Event::Stopped => screen.stopped = true,
             _ => {}
         }
     }
 }
 
-impl Dispatch<CaptureFrame, ()> for Capture {
+impl Dispatch<CaptureFrame, usize> for Capture {
     fn event(
         state: &mut Self,
         _: &CaptureFrame,
         event: frame::Event,
-        _: &(),
+        index: &usize,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let resizable = state.resizable;
+        let state = &mut state.screens[*index];
         match event {
             frame::Event::Ready => state.ready = true,
             frame::Event::Failed {
                 reason: WEnum::Value(FailureReason::BufferConstraints),
-            } if state.configured => state.ready = true,
+            } if resizable || (state.authorized.is_none() && state.configured) => {
+                state.rejected = true;
+                state.ready = true;
+            }
             frame::Event::Failed {
                 reason: WEnum::Value(FailureReason::Stopped),
             } => state.stopped = true,

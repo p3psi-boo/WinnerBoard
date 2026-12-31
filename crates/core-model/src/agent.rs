@@ -13,6 +13,7 @@ pub enum AgentPermission {
     Display,
     Tasks,
     Commands,
+    Selection,
 }
 
 impl FromStr for AgentPermission {
@@ -21,6 +22,13 @@ impl FromStr for AgentPermission {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::deserialize(value::StrDeserializer::new(value))
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentPrompt {
+    pub id: u32,
+    pub prompt: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -33,6 +41,7 @@ pub enum AgentAction {
         size: [i32; 2],
     },
     AgentCommands(Vec<(String, String)>),
+    AgentPrompt(AgentPrompt),
     AgentTask {
         name: String,
         status: String,
@@ -89,9 +98,15 @@ enum Message<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         windows: Option<&'a [AgentWindow]>,
     },
-    Invoke {
-        invoke: &'a str,
-    },
+    Event(&'a AgentEvent),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentEvent {
+    Invoke(String),
+    Selection(String),
+    Decision { id: u32, approved: bool },
 }
 
 #[derive(Default)]
@@ -138,8 +153,18 @@ impl AgentEncoder {
         Ok(())
     }
 
+    #[deprecated(note = "Use AgentEncoder::event with AgentEvent::Invoke")]
     pub fn invoke(&mut self, scope: Scope, invoke: &str, output: &mut Vec<u8>) -> io::Result<()> {
-        self.append(scope, Message::Invoke { invoke }, output)
+        self.event(scope, &AgentEvent::Invoke(invoke.to_owned()), output)
+    }
+
+    pub fn event(
+        &mut self,
+        scope: Scope,
+        event: &AgentEvent,
+        output: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        self.append(scope, Message::Event(event), output)
     }
 
     fn append(

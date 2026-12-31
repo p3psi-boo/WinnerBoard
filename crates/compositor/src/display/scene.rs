@@ -310,6 +310,9 @@ where
             } else if direct || reveal.is_some() {
                 current.flight = Flight::new(pose);
             } else {
+                let spring = placement
+                    .layout_slot()
+                    .map_or(spring, |slot| slot.spring(spring));
                 pose = current.flight.sample(pose, now, spring);
             }
             if overview {

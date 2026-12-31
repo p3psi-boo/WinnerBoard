@@ -7,7 +7,6 @@ use ashpd::desktop::{
     screencast::{Screencast, SelectSourcesOptions, SourceType, Stream},
 };
 use futures_util::StreamExt;
-use ironrdp_server::BitmapUpdate;
 use tokio::sync::watch;
 
 async fn supervise(
@@ -39,7 +38,7 @@ fn selected(streams: &[Stream], source: SourceType) -> Result<&Stream> {
 pub async fn run(
     virtual_output: bool,
     input: Option<(String, UnixDatagram)>,
-    frames: watch::Sender<Option<BitmapUpdate>>,
+    frames: watch::Sender<Option<crate::DesktopFrame>>,
 ) -> Result<()> {
     // A private connection also ends pending portal requests if run is cancelled.
     let connection = ashpd::zbus::Connection::session().await?;

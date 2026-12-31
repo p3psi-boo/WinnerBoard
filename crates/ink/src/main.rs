@@ -23,7 +23,10 @@ use smithay_client_toolkit::{
             window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
         },
     },
-    shm::{Shm, ShmHandler, slot::SlotPool},
+    shm::{
+        Shm, ShmHandler,
+        slot::{Buffer, SlotPool},
+    },
 };
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle,
@@ -53,9 +56,12 @@ struct App {
     seats: SeatState,
     gestures: Option<ZwpPointerGesturesV1>,
     pinch: Option<Pinch>,
+    touch_view: Option<TouchView>,
     outputs: OutputState,
     shm: Shm,
     pool: SlotPool,
+    front: Option<Buffer>,
+    back: Option<(Buffer, [i32; 4])>,
     window: Window,
     width: i32,
     height: i32,
@@ -65,6 +71,12 @@ struct App {
     exit: bool,
     inputs: std::collections::HashMap<u32, SeatInput>,
     active: Option<(WlSeat, Source)>,
+}
+
+struct TouchView {
+    owner: WlSeat,
+    scale: f64,
+    offset: [f64; 2],
 }
 
 struct Pinch {
@@ -85,6 +97,7 @@ struct SeatInput {
     touch: Option<WlTouch>,
     ctrl: bool,
     fingers: Vec<(i32, [f64; 2])>,
+    toolbar_tap: Option<f64>,
 }
 
 impl SeatInput {
@@ -150,10 +163,13 @@ fn main() -> Result<()> {
         seats,
         gestures: globals.bind(&qh, 1..=1, ()).ok(),
         pinch: None,
+        touch_view: None,
         window,
         registry: RegistryState::new(&globals),
         outputs: OutputState::new(&globals, &qh),
         pool: SlotPool::new(960 * 640 * 4, &shm)?,
+        front: None,
+        back: None,
         shm,
         width: 960,
         height: 640,
@@ -183,15 +199,41 @@ fn main() -> Result<()> {
 impl App {
     fn draw(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
         let (w, h) = (self.width, self.height);
-        let (buffer, canvas) = self.pool.create_buffer(w, h, w * 4, Format::Argb8888)?;
-        paint::draw(&mut self.document, canvas, w, h)?;
+        let (image, damage) = paint::draw(&mut self.document, w, h)?;
+        self.dirty = false;
+        if damage[2] <= 0 || damage[3] <= 0 {
+            return Ok(());
+        }
+        let data = image.data()?;
+        let buffer = if let Some((buffer, repair)) = self.back.take()
+            && buffer.stride() == w * 4
+            && buffer.height() == h
+            && let Some(pixels) = buffer.canvas(&mut self.pool)
+        {
+            for [x, y, width, height] in [repair, damage] {
+                for row in y..y + height {
+                    let start = (row * w + x) as usize * 4;
+                    let range = start..start + width as usize * 4;
+                    pixels[range.clone()].copy_from_slice(&data[range]);
+                }
+            }
+            buffer
+        } else {
+            let (buffer, pixels) = self.pool.create_buffer(w, h, w * 4, Format::Argb8888)?;
+            pixels[..data.len()].copy_from_slice(&data);
+            buffer
+        };
         let surface = self.window.wl_surface();
         buffer.attach_to(surface)?;
-        surface.damage(0, 0, w, h);
+        self.back = self
+            .front
+            .replace(buffer)
+            .filter(|old| old.stride() == w * 4 && old.height() == h)
+            .map(|old| (old, damage));
+        surface.damage(damage[0], damage[1], damage[2], damage[3]);
         surface.frame(qh, surface.clone());
         self.window.commit();
         self.pending = true;
-        self.dirty = false;
         Ok(())
     }
 
@@ -226,6 +268,23 @@ impl App {
         }
     }
 
+    fn cancel_touch(&mut self, seat: &WlSeat) {
+        if let Some(input) = self.inputs.get_mut(&seat.id().protocol_id()) {
+            input.fingers.clear();
+            input.toolbar_tap = None;
+        }
+        if let Some(view) = &self.touch_view
+            && &view.owner == seat
+        {
+            self.document.scale = view.scale;
+            self.document.offset = view.offset;
+            self.touch_view = None;
+            self.document.base = None;
+            self.dirty = true;
+        }
+        self.cancel_stroke(seat, Source::Touch);
+    }
+
     fn keyboard_input(&mut self, keyboard: &WlKeyboard) -> Option<&mut SeatInput> {
         self.inputs
             .values_mut()
@@ -233,6 +292,13 @@ impl App {
     }
 
     fn input(&mut self, seat: &WlSeat, phase: Phase, sample: Sample, eraser: bool) {
+        if matches!(phase, Phase::Down)
+            && self.touch_view.as_ref().is_some_and(|view| {
+                &view.owner != seat || sample.source != Source::Pen || sample.y < 48.
+            })
+        {
+            return;
+        }
         if matches!(phase, Phase::Down) && sample.source != Source::Mouse {
             self.cancel_pinch();
         }
@@ -471,7 +537,25 @@ impl TouchHandler for App {
         };
         input.fingers.push((id, [x, y]));
         if input.fingers.len() > 1 || self.tablet.near(seat) {
+            input.toolbar_tap = None;
+            let pair = input.fingers.len() == 2 && input.fingers.iter().all(|(_, p)| p[1] >= 48.);
             self.cancel_stroke(seat, Source::Touch);
+            if pair
+                && !self.document.selecting()
+                && (self.active.is_none() || self.owns(seat, Source::Pen))
+                && self.touch_view.is_none()
+            {
+                self.cancel_pinch();
+                self.touch_view = Some(TouchView {
+                    owner: seat.clone(),
+                    scale: self.document.scale,
+                    offset: self.document.offset,
+                });
+            }
+        } else if y < 48. {
+            if self.active.is_none() && self.pinch.is_none() && self.touch_view.is_none() {
+                input.toolbar_tap = Some(x);
+            }
         } else {
             self.input(
                 seat,
@@ -503,11 +587,12 @@ impl TouchHandler for App {
             return;
         };
         let [a, b] = std::mem::replace(&mut input.fingers[index].1, [x, y]);
-        if self.tablet.near(seat) {
-            self.cancel_stroke(seat, Source::Touch);
-            return;
-        }
-        if input.fingers.len() == 2 && self.active.is_none() {
+        if input.fingers.len() == 2
+            && self
+                .touch_view
+                .as_ref()
+                .is_some_and(|view| &view.owner == seat)
+        {
             let [u, v] = input.fingers[1 - index].1;
             let old = (a - u).hypot(b - v);
             let new = (x - u).hypot(y - v);
@@ -519,7 +604,12 @@ impl TouchHandler for App {
                 );
                 self.dirty = true;
             }
+        } else if self.tablet.near(seat) {
+            self.cancel_stroke(seat, Source::Touch);
         } else if input.fingers.len() == 1 {
+            if y >= 48. {
+                input.toolbar_tap = None;
+            }
             self.input(
                 seat,
                 Phase::Move,
@@ -551,8 +641,24 @@ impl TouchHandler for App {
         };
         input.fingers.swap_remove(index);
         let empty = input.fingers.is_empty();
+        if empty
+            && self
+                .touch_view
+                .as_ref()
+                .is_some_and(|view| &view.owner == seat)
+        {
+            self.touch_view = None;
+        }
+        let tap = input.toolbar_tap.take();
         if self.tablet.near(seat) {
             self.cancel_stroke(seat, Source::Touch);
+        } else if let Some(x) = tap
+            && self.active.is_none()
+            && self.pinch.is_none()
+            && self.touch_view.is_none()
+        {
+            self.document.button(x, self.width);
+            self.dirty = true;
         }
         if empty && self.owns(seat, Source::Touch) {
             self.document.finish();
@@ -561,11 +667,10 @@ impl TouchHandler for App {
         }
     }
     fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, touch: &WlTouch) {
-        let Some((seat, input)) = SeatInput::for_touch(&mut self.inputs, touch) else {
+        let Some((seat, _)) = SeatInput::for_touch(&mut self.inputs, touch) else {
             return;
         };
-        input.fingers.clear();
-        self.cancel_stroke(seat, Source::Touch);
+        self.cancel_touch(seat);
     }
     fn shape(
         &mut self,
@@ -667,6 +772,9 @@ impl TabletHandler for App {
         self.input(seat, phase, sample, eraser);
     }
     fn pen_enter(&mut self, seat: &WlSeat, _: &WlSurface) {
+        if let Some(input) = self.inputs.get_mut(&seat.id().protocol_id()) {
+            input.toolbar_tap = None;
+        }
         self.cancel_stroke(seat, Source::Touch);
     }
 }
@@ -762,13 +870,12 @@ impl SeatHandler for App {
                 self.cancel_stroke(&seat, Source::Mouse);
             }
             Capability::Touch => {
-                input.fingers.clear();
                 if let Some(touch) = input.touch.take()
                     && touch.version() >= 3
                 {
                     touch.release();
                 }
-                self.cancel_stroke(&seat, Source::Touch);
+                self.cancel_touch(&seat);
             }
             _ => {}
         }

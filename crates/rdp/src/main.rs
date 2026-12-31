@@ -22,19 +22,27 @@ use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 use graphics::{Pipeline, Signals, Status};
 use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
+use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
 use ironrdp_server::{
     BitmapUpdate, ConnectionHandler, Credentials, DesktopSize, DisplayContext, DisplayUpdate,
     RdpServer, RdpServerDisplay, RdpServerDisplayUpdates, ServerError, ServerErrorExt, ServerEvent,
     ServerResult, autodetect::AutoDetectHandles,
 };
 use tokio::sync::{oneshot, watch};
-use tokio::time::{Duration, Instant, sleep_until};
+use tokio::time::{Duration, Instant, sleep_until, timeout_at};
 use tokio_rustls::rustls::{
     ServerConfig,
     crypto::aws_lc_rs,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
+use winnerboard_core::{RemoteInput, rdp_desktop_size};
 use x509_cert::{Certificate, der::Decode};
+
+#[derive(Clone)]
+struct DesktopFrame {
+    bitmap: BitmapUpdate,
+    monitors: Vec<[u16; 2]>,
+}
 
 fn desktop_size(frame: &BitmapUpdate) -> DesktopSize {
     DesktopSize {
@@ -43,16 +51,55 @@ fn desktop_size(frame: &BitmapUpdate) -> DesktopSize {
     }
 }
 
+struct MonitorSetup {
+    count: u32,
+    accepted: Mutex<Option<Vec<Monitor>>>,
+}
+
+fn monitor_layout(dimensions: &[[u16; 2]]) -> Vec<Monitor> {
+    let mut left = 0;
+    let mut monitors = Vec::with_capacity(dimensions.len());
+    for &[width, height] in dimensions {
+        monitors.push(Monitor {
+            left,
+            top: 0,
+            right: left + i32::from(width) - 1,
+            bottom: i32::from(height) - 1,
+            flags: if left == 0 {
+                MonitorFlags::PRIMARY
+            } else {
+                MonitorFlags::empty()
+            },
+        });
+        left += i32::from(width);
+    }
+    monitors
+}
+
 #[derive(Clone)]
 struct Display {
     signals: Arc<Signals>,
     input: Option<input::Handler>,
     portal: bool,
-    frames: watch::Receiver<Option<BitmapUpdate>>,
+    multiple: Option<Arc<MonitorSetup>>,
+    frames: watch::Receiver<Option<DesktopFrame>>,
     negotiated: Arc<Mutex<Option<DesktopSize>>>,
 }
 
 impl ConnectionHandler for Display {
+    fn on_connection_info(&mut self, info: &ironrdp_server::ConnectionInfo) {
+        let Some(layout) = &self.multiple else { return };
+        let frames = self.frames.borrow();
+        let Some(frame) = frames.as_ref() else { return };
+        let mut monitors = info.client_monitors.clone();
+        monitors.sort_by_key(|monitor| monitor.left);
+        // Without GCC monitor data only a single tiled desktop can be advertised.
+        *layout.accepted.lock().unwrap() = (info.client_desktop_size
+            == desktop_size(&frame.bitmap)
+            && (monitors.is_empty() || monitors == monitor_layout(&frame.monitors)))
+        .then_some(monitors);
+    }
+
     fn on_disconnected(
         &mut self,
         _: SocketAddr,
@@ -70,6 +117,11 @@ impl ConnectionHandler for Display {
     }
 
     fn on_accept(&mut self, _: SocketAddr) -> bool {
+        if let Some(layout) = &self.multiple {
+            *layout.accepted.lock().unwrap() = None;
+        }
+        *self.signals.layout.lock().unwrap() = None;
+        self.signals.frame_ack.store(0, Ordering::Release);
         *self.negotiated.lock().unwrap() = None;
         true
     }
@@ -85,26 +137,66 @@ impl RdpServerDisplay for Display {
                 .is_some_and(input::Handler::allows_resize)
     }
 
+    async fn monitor_count(&mut self) -> u32 {
+        self.multiple.as_ref().map_or(1, |setup| setup.count)
+    }
+
     fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
+        let Some(input) = &self.input else { return };
+        if self.portal || !input.allows_resize() {
+            return;
+        }
+        if let Some(setup) = &self.multiple {
+            if layout.monitors().len() != setup.count as usize
+                || setup
+                    .accepted
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_none_or(Vec::is_empty)
+            {
+                return;
+            }
+            let mut left = 0;
+            let mut dimensions = Vec::with_capacity(setup.count as usize);
+            for monitor in layout.monitors() {
+                if monitor.is_primary() != (left == 0) || monitor.position() != Some((left, 0)) {
+                    return;
+                }
+                let (width, height) = monitor.dimensions();
+                dimensions.push([width as u16, height as u16]);
+                left += width as i32;
+            }
+            if rdp_desktop_size(&dimensions).is_some() {
+                *self.signals.layout.lock().unwrap() = Some(dimensions);
+                self.signals.redraw.notify_one();
+            }
+            return;
+        }
         let [monitor] = layout.monitors() else {
             return;
         };
-        if self.portal || !monitor.is_primary() || monitor.position() != Some((0, 0)) {
+        if !monitor.is_primary() || monitor.position() != Some((0, 0)) {
             return;
         }
         // IronRDP validates both dimensions (200..=8192) and requires even width.
         let (width, height) = monitor.dimensions();
-        if width * height <= 3840 * 2400
-            && let Some(input) = &self.input
-        {
-            input.resize(width, height);
+        if width * height <= 3840 * 2400 {
+            input.display_control(RemoteInput::Resize { width, height });
         }
     }
 
     async fn size(&mut self) -> DesktopSize {
         // Keep the advertised size stable throughout activation.
         *self.negotiated.lock().unwrap().get_or_insert_with(|| {
-            desktop_size(self.frames.borrow().as_ref().expect("capture started"))
+            desktop_size(
+                &self
+                    .frames
+                    .borrow()
+                    .as_ref()
+                    .expect("capture started")
+                    .bitmap,
+            )
         })
     }
 
@@ -116,6 +208,29 @@ impl RdpServerDisplay for Display {
         &mut self,
         context: DisplayContext,
     ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+        let size = self.size().await;
+        let current = self
+            .frames
+            .borrow()
+            .as_ref()
+            .expect("capture started")
+            .clone();
+        let monitors = if let Some(layout) = &self.multiple {
+            layout
+                .accepted
+                .lock()
+                .unwrap()
+                .clone()
+                .filter(|accepted| {
+                    size == desktop_size(&current.bitmap)
+                        && (accepted.is_empty() || *accepted == monitor_layout(&current.monitors))
+                })
+                .ok_or_else(|| {
+                    ServerError::reason("monitor layout", "unauthorized monitor layout")
+                })?
+        } else {
+            Vec::new()
+        };
         if let Some(input) = &self.input {
             input.connect();
         }
@@ -123,7 +238,11 @@ impl RdpServerDisplay for Display {
         frames.mark_changed();
         Ok(Box::new(Updates {
             network: context.autodetect,
-            pipeline: Pipeline::new(context.gfx_handle, self.size().await),
+            pipeline: Pipeline::new(context.gfx_handle, size, monitors),
+            monitors: current.monitors,
+            input: self.input.clone(),
+            resize: None,
+            confirm: None,
             encoder: Some(encoder::Encoder::default()),
             signals: self.signals.clone(),
             measure_at: Instant::now(),
@@ -152,8 +271,12 @@ struct Updates {
     network: AutoDetectHandles,
     measure_at: Instant,
     pipeline: Pipeline,
+    monitors: Vec<[u16; 2]>,
+    input: Option<input::Handler>,
+    resize: Option<(Vec<[u16; 2]>, Instant)>,
+    confirm: Option<(u32, Instant)>,
     encoder: Option<encoder::Encoder>,
-    frames: watch::Receiver<Option<BitmapUpdate>>,
+    frames: watch::Receiver<Option<DesktopFrame>>,
     negotiated: Arc<Mutex<Option<DesktopSize>>>,
     delivered: Option<BitmapUpdate>,
     pending: Option<BoxFuture<'static, ServerResult<Prepared>>>,
@@ -231,6 +354,22 @@ impl Updates {
 impl RdpServerDisplayUpdates for Updates {
     async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
         loop {
+            // Do not route coordinates against the new layout until the client
+            // has decoded the first full frame following ResetGraphics.
+            if let Some((id, deadline)) = self.confirm {
+                while self.signals.frame_ack.load(Ordering::Acquire) != u64::from(id) + 1 {
+                    if timeout_at(deadline, self.signals.acknowledged.notified())
+                        .await
+                        .is_err()
+                    {
+                        return Ok(None);
+                    }
+                }
+                if let Some(input) = &self.input {
+                    input.display_control(RemoteInput::LayoutReady);
+                }
+                self.confirm = None;
+            }
             // IronRDP cancels this future for input. Keep exactly one comparison or encode alive.
             if let Some(pending) = &mut self.pending {
                 let result = pending.await;
@@ -256,16 +395,19 @@ impl RdpServerDisplayUpdates for Updates {
                         return Ok(Some(DisplayUpdate::Bitmap(region)));
                     }
                     Transfer::Video(packet) => {
-                        if !self.pipeline.send(
+                        let Some(id) = self.pipeline.send(
                             &frame,
                             packet.as_deref(),
                             self.signals.sender.get().unwrap(),
-                        ) {
+                        ) else {
                             return Ok(None);
+                        };
+                        if self.resize.take().is_some() {
+                            self.confirm = Some((id, Instant::now() + Duration::from_secs(5)));
                         }
                         self.delivered = Some(frame);
                         let mut negotiated = self.negotiated.lock().unwrap();
-                        if *negotiated != Some(size) {
+                        if self.confirm.is_some() || *negotiated != Some(size) {
                             *negotiated = Some(size);
                             return Ok(Some(DisplayUpdate::GraphicsResize(size)));
                         }
@@ -277,16 +419,53 @@ impl RdpServerDisplayUpdates for Updates {
                 sleep_until(self.next_frame).await;
             }
             self.pipeline.wait_for_capacity(&self.signals).await;
-            tokio::select! {
-                biased;
-                _ = self.signals.redraw.notified() => self.delivered = None,
-                result = self.frames.changed() => if result.is_err() { return Ok(None); },
+            if self.resize.is_none()
+                && !self.monitors.is_empty()
+                && self.signals.frame_ack.load(Ordering::Acquire) != 0
+                && self.pipeline.status() == Status::Ready
+                && let Some(input) = &self.input
+                && let Some(target) = self.signals.layout.lock().unwrap().take()
+                && target != self.monitors
+            {
+                input.display_control(RemoteInput::MonitorLayout(target.clone()));
+                self.resize = Some((target, Instant::now() + Duration::from_secs(5)));
             }
-            let Some(frame) = self.frames.borrow_and_update().clone() else {
+            let captured = if let Some((target, deadline)) = &self.resize {
+                let ready = self.frames.wait_for(|frame| {
+                    frame
+                        .as_ref()
+                        .is_some_and(|frame| &frame.monitors == target)
+                });
+                match timeout_at(*deadline, ready).await {
+                    Ok(Ok(frame)) => frame.clone(),
+                    _ => return Ok(None),
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = self.signals.redraw.notified() => self.delivered = None,
+                    result = self.frames.changed() => if result.is_err() { return Ok(None); },
+                }
+                self.frames.borrow_and_update().clone()
+            };
+            let Some(DesktopFrame {
+                bitmap: frame,
+                monitors,
+            }) = captured
+            else {
                 return Ok(None);
             };
             let size = desktop_size(&frame);
             let video = self.pipeline.status() == Status::Ready;
+            if self.monitors != monitors {
+                if !video || self.resize.is_none() {
+                    return Ok(None);
+                }
+                self.pipeline.set_monitors(monitor_layout(&monitors));
+                self.monitors = monitors;
+                self.delivered = None;
+                self.encoder = Some(encoder::Encoder::default());
+            }
             if !video {
                 let mut negotiated = self.negotiated.lock().unwrap();
                 if *negotiated != Some(size) {
@@ -466,6 +645,22 @@ async fn main() -> Result<()> {
             .map(audio::factory)
             .transpose()?;
     }
+    let mut monitors = Vec::new();
+    let resizable = input.as_ref().is_some_and(input::Handler::allows_resize);
+    let multiple = if let Some(raw) = env::var_os("WINNERBOARD_RDP_MONITORS") {
+        ensure!(
+            !portal && login_control.is_some() && (!resizable || avc),
+            "multiple monitors require dedicated login and AVC for resizing"
+        );
+        monitors = serde_json::from_str(raw.to_str().context("invalid monitor list")?)?;
+        rdp_desktop_size(&monitors).context("invalid monitor layout")?;
+        Some(Arc::new(MonitorSetup {
+            count: monitors.len() as u32,
+            accepted: Mutex::default(),
+        }))
+    } else {
+        None
+    };
     let rdpei = input.as_ref().and_then(input::Handler::rdpei_factory);
     let (tx, mut frames) = watch::channel(None);
     let source = async move {
@@ -474,8 +669,10 @@ async fn main() -> Result<()> {
         }
         let (done, stopped) = oneshot::channel();
         std::thread::spawn(move || {
-            let _ =
-                done.send(capture::run(tx).map_err(|error| anyhow::Error::msg(error.to_string())));
+            let _ = done.send(
+                capture::run(tx, monitors, resizable)
+                    .map_err(|error| anyhow::Error::msg(error.to_string())),
+            );
         });
         stopped.await?
     };
@@ -493,6 +690,7 @@ async fn main() -> Result<()> {
         signals: signals.clone(),
         input: input.clone(),
         portal,
+        multiple,
         frames: frames.clone(),
         negotiated: Arc::default(),
     };
@@ -504,6 +702,7 @@ async fn main() -> Result<()> {
         None => builder.with_no_input(),
     }
     .with_display_handler(display.clone())
+    .with_honor_client_monitor_layout(display.multiple.is_some())
     .with_gfx_factory(avc.then(|| {
         Box::new(graphics::Factory(signals.clone())) as Box<dyn ironrdp_server::GfxServerFactory>
     }))

@@ -1,6 +1,6 @@
 export const PROTOCOL_VERSION = 1;
 export const COMPONENT_SDK_VERSION = 1;
-export const AGENT_PERMISSIONS = ["status", "desks", "windows", "display", "tasks", "commands"] as const;
+export const AGENT_PERMISSIONS = ["status", "desks", "windows", "display", "tasks", "commands", "selection"] as const;
 export type AgentPermission = typeof AGENT_PERMISSIONS[number];
 
 export type Layout = "floating" | "split" | "columns" | "rows" | "tiled";
@@ -12,6 +12,7 @@ export interface Display {
   readonly kind: "nested" | "physical" | "virtual" | "remote";
   readonly size: [number, number];
   readonly logical: [number, number];
+  readonly position: [number, number];
   readonly usable: [x: number, y: number, width: number, height: number];
   readonly scale: number;
   readonly rotation: number;
@@ -50,10 +51,49 @@ export interface App {
   readonly icon: string | null;
 }
 
+export type ComponentPermission = "compute" | "storage" | "network" | "system";
+
+export interface WidgetButton {
+  readonly id: string;
+  readonly label: string;
+  readonly effect?: "update" | "fetch" | "mute" | "unmute";
+}
+
+export interface WidgetInput {
+  readonly title: string;
+  readonly value: string;
+  readonly minute: number;
+  readonly action: string | null;
+  readonly state: string | null;
+  readonly response: string | null;
+}
+
+export type WidgetOutput = readonly [title: string, value: string, state?: string];
+
+export interface LayoutSlot {
+  /** x, y, width and height in ten-thousandths of the work area. */
+  readonly rect: readonly [number, number, number, number];
+  readonly springPercent?: number;
+  readonly motionCurve?: "smooth" | "spring";
+}
+
+export type SlotItem =
+  | { readonly kind: "pinned" | "running" | "workspaces" | "widgets" }
+  | { readonly kind: "page"; readonly page: Exclude<Page, "desktop"> };
+
+/** Trust is scoped to the location (e.g. mounts: ["launcher"]), not to all slots. */
+export interface SlotEntry {
+  readonly mount: "slot";
+  readonly location: "home" | "shelf" | "launcher" | "overview" | "hub" | "controls" | "notifications";
+  readonly columns: number;
+  readonly items: readonly SlotItem[];
+}
+
 export type ComponentEntry =
+  | SlotEntry
   | {
       readonly mount: "theme";
-      readonly accent: "teal" | "indigo" | "amber";
+      readonly accent: "teal" | "indigo" | "amber" | readonly [red: number, green: number, blue: number];
       readonly dark: boolean;
       readonly largeText: boolean;
       readonly reduceMotion: boolean;
@@ -70,8 +110,9 @@ export type ComponentEntry =
       readonly location: "home" | "hub" | "shelf" | "notifications";
       readonly title: string;
       readonly value: string;
+      readonly buttons?: readonly WidgetButton[];
     }
-  | { readonly mount: "layout"; readonly columns: number; readonly gap: number };
+  | { readonly mount: "layout"; readonly columns: number; readonly gap: number; readonly slots?: readonly LayoutSlot[] };
 
 interface ComponentMetadata {
   readonly id: string;
@@ -89,20 +130,56 @@ type StaticComponent = ComponentMetadata & {
 };
 
 type ComputeWidget<Program> = ComponentMetadata & {
-  readonly permissions: readonly ["compute"];
+  readonly permissions: readonly ["compute", ...Exclude<ComponentPermission, "compute">[]];
   readonly entry: WidgetEntry & Program;
 };
 
 export type WidgetEntry = Extract<ComponentEntry, { mount: "widget" }>;
-export type Component = StaticComponent | ComputeWidget<{ readonly program?: never }>;
+export type Component = (StaticComponent | ComputeWidget<{ readonly program?: never }>) & { readonly instance?: number };
 export type ComponentManifest = StaticComponent | ComputeWidget<{ readonly program: string }>;
 
 export type ServiceAccess = "launch" | "documents" | "contacts" | "system" | "network" | "hub" | "annotations" | "previews";
 
+export interface PointerOptions {
+  speed: number;
+  scrollSpeed: number;
+  naturalScroll: boolean;
+  tap: boolean;
+  disableWhileTyping: boolean;
+  threeFingerDrag: boolean;
+}
+
+export interface PointerInfo {
+  readonly id: number;
+  readonly touchpad: boolean;
+  readonly customized: boolean;
+  readonly persistent: boolean;
+  readonly values: { readonly [K in keyof PointerOptions]: PointerOptions[K] | null };
+}
+
+export interface GestureBindings {
+  readonly top: "off" | "controls" | "notifications" | "launcher" | "hub" | "overview";
+  readonly home: GestureBindings["top"];
+  readonly right: GestureBindings["top"];
+  readonly threeHorizontal: "auto" | "windows" | "desks" | "strip" | "application";
+  readonly threeVertical: GestureBindings["threeHorizontal"] | "overview";
+  readonly fourHorizontal: GestureBindings["threeHorizontal"];
+  readonly fourVertical: GestureBindings["threeVertical"];
+  readonly pinchLauncher: boolean;
+}
+
+export const DEFAULT_GESTURES: GestureBindings = {
+  top: "controls", home: "hub", right: "off",
+  threeHorizontal: "auto", threeVertical: "auto", fourHorizontal: "auto", fourVertical: "auto",
+  pinchLauncher: false,
+};
+
 export interface Desktop {
+  readonly pointers: readonly PointerInfo[];
   readonly page: Page;
   readonly agent: { id: number; pid: number; allowed: boolean; permissions: readonly AgentPermission[] } | null;
   readonly agentTasks: readonly [string, string, number | null][];
+  readonly agentPrompt: { readonly id: number; readonly prompt: string } | null;
   readonly agentCommands: readonly [string, string][];
   readonly components: readonly Component[];
   readonly componentsAvailable: boolean;
@@ -114,6 +191,7 @@ export interface Desktop {
   readonly settings: {
     readonly deviceMode: "auto" | "compact" | "desktop" | "paper";
     readonly useComponents: boolean;
+    readonly disabledComponents: readonly string[];
     readonly vertical: boolean;
     readonly grid: number;
     readonly reduceMotion: boolean;
@@ -132,6 +210,7 @@ export interface Desktop {
     readonly workspaceSwipe: boolean;
     readonly edgeWidth: number;
     readonly overviewDelay: number;
+    readonly gestures: GestureBindings;
     readonly fullscreenGestures: boolean;
     readonly pinHub: boolean;
     readonly scrollSpeed: number;
@@ -158,6 +237,7 @@ export interface Desktop {
   readonly charging: boolean;
   readonly temperature: number | null;
   readonly constrained: boolean;
+  readonly tabletMode: boolean;
   readonly connection: string | null;
   readonly volume: number | null;
   readonly muted: boolean;
@@ -216,10 +296,15 @@ export interface Command<A = Action> {
 
 export type MotionRect = [x: number, y: number, width: number, height: number];
 
+export type DisplayConfig = Pick<Display, "id" | "size" | "rotation" | "scale"> & Partial<Pick<Display, "refresh" | "position">>;
+
 export type Action =
   | { setDeviceMode: Desktop["settings"]["deviceMode"] }
   | { useComponents: boolean }
+  | { setComponent: { id: string; enabled: boolean } }
+  | { pressWidget: { id: string; instance: number; button: string } }
   | { acceptAgent: number }
+  | { answerAgent: { connection: number; id: number; approved: boolean } }
   | { revokeAgent: number }
   | { invokeAgent: { connection: number; id: string } }
   | { revokeAccess: ServiceAccess }
@@ -231,7 +316,8 @@ export type Action =
   | { removeDesk: number }
   | "undoLayout"
   | { createDisplay: { workspace: number; size: [number, number] } }
-  | { setDisplay: Pick<Display, "id" | "size" | "rotation" | "scale"> & Partial<Pick<Display, "refresh">> }
+  | { setDisplay: DisplayConfig }
+  | { configureDisplays: readonly DisplayConfig[] }
   | { removeDisplay: number }
   | { assignDisplay: { id: number; workspace: number } }
   | { focusWindow: number }
@@ -259,6 +345,7 @@ export type Action =
   | { largeText: boolean }
   | { dark: boolean }
   | { autoLockMinutes: number }
+  | { setPointer: { id: number; options: Partial<PointerOptions> } }
   | { touchpadSpeed: number }
   | { mouseSpeed: number }
   | { naturalScroll: boolean }
@@ -271,6 +358,7 @@ export type Action =
   | { edgeWidth: number }
   | { overviewDelay: number }
   | { fullscreenGestures: boolean }
+  | { gestures: GestureBindings }
   | "resetGestures"
   | { pinHub: boolean }
   | { scrollSpeed: number }
@@ -293,10 +381,12 @@ export type Action =
   | { toggleDevice: number }
   | { dismiss: number }
   | { copyNotification: number }
+  | { shareNotification: { connection: number; id: number } }
   | { notificationAction: { id: number; key: string } }
   | "sendClipboard" | "receiveClipboard" | "stopSharing";
 
 export type AgentAction =
+  | { agentPrompt: NonNullable<Desktop["agentPrompt"]> }
   | { agentCommands: readonly (readonly [string, string])[] }
   | Extract<Action, { activateWorkspace: number } | { focusWindow: number } | { createDisplay: unknown }>
   | { agentTask: { name: string; status: string; progress: number | null } };

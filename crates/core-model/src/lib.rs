@@ -17,6 +17,23 @@ pub struct SessionId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayId(pub u32);
 
+pub fn rdp_desktop_size(monitors: &[[u16; 2]]) -> Option<[u16; 2]> {
+    if !(2..=4).contains(&monitors.len()) {
+        return None;
+    }
+    let mut width = 0;
+    let mut height = 0;
+    for &[w, h] in monitors {
+        if !(320..=4096).contains(&w) || w % 2 != 0 || !(240..=4096).contains(&h) {
+            return None;
+        }
+        width += w;
+        height = height.max(h);
+    }
+    (width <= 8192 && u32::from(width) * u32::from(height) <= 3840 * 2400)
+        .then_some([width, height])
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeatId(pub u32);
 
@@ -49,11 +66,23 @@ pub struct Display {
     pub kind: DisplayKind,
     pub size: [i32; 2],
     pub logical: [i32; 2],
+    pub position: [i32; 2],
     pub usable: [i32; 4],
     pub workspace: WorkspaceId,
     pub scale: u16,
     pub rotation: u16,
     pub refresh: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisplayConfig {
+    pub id: DisplayId,
+    pub size: [i32; 2],
+    pub scale: u16,
+    pub rotation: u16,
+    pub refresh: Option<i32>,
+    pub position: Option<[i32; 2]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +181,16 @@ pub struct Notice {
     pub progress: Option<u8>,
 }
 
+impl Notice {
+    pub fn text(&self) -> &str {
+        if self.body.is_empty() {
+            &self.summary
+        } else {
+            &self.body
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Document {
     pub id: u32,
@@ -219,11 +258,110 @@ pub enum DeviceMode {
     Paper,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EdgeAction {
+    Off,
+    Controls,
+    Notifications,
+    Launcher,
+    Hub,
+    Overview,
+}
+
+impl EdgeAction {
+    pub fn page(self) -> Option<Page> {
+        Some(match self {
+            Self::Off => return None,
+            Self::Controls => Page::Controls,
+            Self::Notifications => Page::Notifications,
+            Self::Launcher => Page::Launcher,
+            Self::Hub => Page::Hub,
+            Self::Overview => Page::Overview,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SwipeAction {
+    Auto,
+    Windows,
+    Desks,
+    Strip,
+    Overview,
+    Application,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GestureBindings {
+    pub top: EdgeAction,
+    pub home: EdgeAction,
+    pub right: EdgeAction,
+    pub three_horizontal: SwipeAction,
+    pub three_vertical: SwipeAction,
+    pub four_horizontal: SwipeAction,
+    pub four_vertical: SwipeAction,
+    pub pinch_launcher: bool,
+}
+
+impl Default for GestureBindings {
+    fn default() -> Self {
+        Self {
+            top: EdgeAction::Controls,
+            home: EdgeAction::Hub,
+            right: EdgeAction::Off,
+            three_horizontal: SwipeAction::Auto,
+            three_vertical: SwipeAction::Auto,
+            four_horizontal: SwipeAction::Auto,
+            four_vertical: SwipeAction::Auto,
+            pinch_launcher: false,
+        }
+    }
+}
+
+impl GestureBindings {
+    pub fn valid(&self) -> bool {
+        self.three_horizontal != SwipeAction::Overview
+            && self.four_horizontal != SwipeAction::Overview
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PointerOptions {
+    pub speed: Option<i16>,
+    pub scroll_speed: Option<u16>,
+    pub natural_scroll: Option<bool>,
+    pub tap: Option<bool>,
+    pub disable_while_typing: Option<bool>,
+    pub three_finger_drag: Option<bool>,
+}
+
+impl PointerOptions {
+    pub fn valid(&self) -> bool {
+        self.speed.is_none_or(|s| (-100..=100).contains(&s))
+            && self.scroll_speed.is_none_or(|s| (25..=300).contains(&s))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PointerInfo {
+    pub id: u32,
+    pub touchpad: bool,
+    pub customized: bool,
+    pub persistent: bool,
+    pub values: PointerOptions,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub device_mode: DeviceMode,
     pub use_components: bool,
+    pub disabled_components: std::collections::BTreeSet<String>,
     pub vertical: bool,
     pub grid: u8,
     pub reduce_motion: bool,
@@ -239,6 +377,7 @@ pub struct Settings {
     pub disable_while_typing: bool,
     pub three_finger_drag: bool,
     pub pen_only: bool,
+    pub gestures: GestureBindings,
     pub workspace_swipe: bool,
     pub edge_width: u8,
     pub overview_delay: u16,
@@ -260,6 +399,7 @@ impl Default for Settings {
         Self {
             device_mode: DeviceMode::Auto,
             use_components: true,
+            disabled_components: Default::default(),
             vertical: false,
             grid: 0,
             reduce_motion: false,
@@ -275,6 +415,7 @@ impl Default for Settings {
             disable_while_typing: true,
             three_finger_drag: false,
             pen_only: false,
+            gestures: GestureBindings::default(),
             workspace_swipe: false,
             edge_width: 16,
             overview_delay: 300,
@@ -324,6 +465,7 @@ pub struct AppPage {
 pub struct Desktop {
     pub agent: Option<AgentInfo>,
     pub agent_tasks: Vec<(String, String, Option<u8>)>,
+    pub agent_prompt: Option<agent::AgentPrompt>,
     pub agent_commands: Vec<(String, String)>,
     pub components: Vec<components::Component>,
     pub components_available: bool,
@@ -341,6 +483,8 @@ pub struct Desktop {
     pub charging: bool,
     pub temperature: Option<i16>,
     pub constrained: bool,
+    #[serde(default)]
+    pub tablet_mode: bool,
     pub connection: Option<String>,
     pub volume: Option<u8>,
     pub muted: bool,
@@ -365,6 +509,7 @@ pub struct Desktop {
     pub clipboard_available: bool,
     pub clipboard_service: bool,
     pub can_drag_three: bool,
+    pub pointers: Vec<PointerInfo>,
     pub message: Option<String>,
 }
 
@@ -414,13 +559,8 @@ pub enum Action {
         size: [i32; 2],
     },
     RemoveDisplay(DisplayId),
-    SetDisplay {
-        id: DisplayId,
-        size: [i32; 2],
-        scale: u16,
-        rotation: u16,
-        refresh: Option<i32>,
-    },
+    SetDisplay(DisplayConfig),
+    ConfigureDisplays(Vec<DisplayConfig>),
     AssignDisplay {
         id: DisplayId,
         workspace: WorkspaceId,
@@ -479,6 +619,10 @@ pub enum Action {
     Dark(bool),
     LargeText(bool),
     AutoLockMinutes(u16),
+    SetPointer {
+        id: u32,
+        options: PointerOptions,
+    },
     TouchpadSpeed(i16),
     MouseSpeed(i16),
     NaturalScroll(bool),
@@ -487,6 +631,7 @@ pub enum Action {
     DisableWhileTyping(bool),
     ThreeFingerDrag(bool),
     PenOnly(bool),
+    Gestures(GestureBindings),
     WorkspaceSwipe(bool),
     EdgeWidth(u8),
     OverviewDelay(u16),
@@ -498,11 +643,21 @@ pub enum Action {
     RestoreSession(bool),
     SetDeviceMode(DeviceMode),
     UseComponents(bool),
+    SetComponent {
+        id: String,
+        enabled: bool,
+    },
+    PressWidget(components::WidgetPress),
     Annotate {
         select: bool,
     },
     AcceptAgent(u32),
     RevokeAgent(u32),
+    AnswerAgent {
+        connection: u32,
+        id: u32,
+        approved: bool,
+    },
     InvokeAgent {
         connection: u32,
         id: String,
@@ -532,6 +687,10 @@ pub enum Action {
     },
     Dismiss(u32),
     CopyNotification(u32),
+    ShareNotification {
+        connection: u32,
+        id: u32,
+    },
     NotificationAction {
         id: u32,
         key: String,
@@ -551,10 +710,12 @@ pub enum RemoteClipboard {
     Failed,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum RemoteInput {
     Connected(u32),
     Disconnected,
+    MonitorLayout(Vec<[u16; 2]>),
+    LayoutReady,
     Resize {
         width: u32,
         height: u32,

@@ -12,6 +12,7 @@
   allowSystem ? false,
   allowAnnotations ? false,
   onScreenKeyboard ? false,
+  handwriting ? null,
   inputMethod ? null,
   components ? null,
   contacts ? null,
@@ -57,6 +58,10 @@ let
   ++ lib.optional allowSystem "--allow-system"
   ++ lib.optional allowAnnotations "--allow-annotations"
   ++ lib.optional onScreenKeyboard "--on-screen-keyboard"
+  ++ lib.optionals (handwriting != null) [
+    "--handwriting"
+    handwriting
+  ]
   ++ lib.optionals (inputMethod != null) [
     "--input-method"
     inputMethod
@@ -80,7 +85,7 @@ let
     "--hub-config"
     hubConfig
   ]
-  ++ lib.optional (allowNetwork && hubConfig != null) "--allow-network";
+  ++ lib.optional (allowNetwork && (hubConfig != null || components != null)) "--allow-network";
 in
 pkgs.runCommand "winnerboard-session"
   {
@@ -90,7 +95,7 @@ pkgs.runCommand "winnerboard-session"
   }
   ''
     mkdir -p "$out/bin" "$out/share/wayland-sessions"
-    ln -s ${native}/bin/winnerboard{,-rdp} "$out/bin/"
+    ln -s ${native}/bin/winnerboard{,-rdp,-background} "$out/bin/"
     makeWrapper ${native}/bin/winnerboard "$out/bin/winnerboard-session" \
       --set XDG_CURRENT_DESKTOP WinnerBoard \
       --set WINNERBOARD_QOS ${lib.boolToString qos} \

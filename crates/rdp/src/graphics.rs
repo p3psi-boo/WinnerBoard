@@ -1,6 +1,9 @@
 use std::{
     net::SocketAddr,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
@@ -11,6 +14,7 @@ use ironrdp_egfx::{
     },
     server::{GraphicsPipelineHandler, GraphicsPipelineServer},
 };
+use ironrdp_pdu::gcc::Monitor;
 use ironrdp_server::{
     BitmapUpdate, DesktopSize, EgfxServerMessage, GfxContext, GfxServerFactory, GfxServerHandle,
     ServerEvent, ServerEventSender,
@@ -22,7 +26,9 @@ use tokio::sync::{Notify, mpsc::UnboundedSender, oneshot};
 pub(crate) struct Signals {
     pub(crate) redraw: Notify,
     pub(crate) sender: OnceLock<UnboundedSender<ServerEvent>>,
-    acknowledged: Notify,
+    pub(crate) acknowledged: Notify,
+    pub(crate) frame_ack: AtomicU64,
+    pub(crate) layout: Mutex<Option<Vec<[u16; 2]>>>,
 }
 
 pub(crate) struct Factory(pub(crate) Arc<Signals>);
@@ -44,7 +50,19 @@ impl GraphicsPipelineHandler for Factory {
         self.0.redraw.notify_one();
     }
 
-    fn on_frame_ack(&mut self, _: u32, _: u32, _: u32) {
+    fn on_frame_ack(&mut self, frame_id: u32, queue_depth: u32, _: u32) {
+        // Reserve zero for connections without active frame acknowledgements.
+        let ack = if queue_depth == u32::MAX {
+            0
+        } else {
+            u64::from(frame_id) + 1
+        };
+        if self.0.frame_ack.swap(ack, Ordering::AcqRel) == 0
+            && ack != 0
+            && self.0.layout.lock().unwrap().is_some()
+        {
+            self.0.redraw.notify_one();
+        }
         self.0.acknowledged.notify_one();
     }
 
@@ -75,12 +93,17 @@ pub(crate) enum Status {
 pub(crate) struct Pipeline {
     handle: Option<GfxServerHandle>,
     surface: Option<u16>,
+    monitors: Vec<Monitor>,
     started: Instant,
     dispatched: Option<oneshot::Receiver<Option<SocketAddr>>>,
 }
 
 impl Pipeline {
-    pub(crate) fn new(handle: Option<GfxServerHandle>, size: DesktopSize) -> Self {
+    pub(crate) fn new(
+        handle: Option<GfxServerHandle>,
+        size: DesktopSize,
+        monitors: Vec<Monitor>,
+    ) -> Self {
         if let Some(handle) = &handle
             && let Ok(mut server) = handle.lock()
             && !server.is_ready()
@@ -90,6 +113,7 @@ impl Pipeline {
         Self {
             handle,
             surface: None,
+            monitors,
             started: Instant::now(),
             dispatched: None,
         }
@@ -122,21 +146,26 @@ impl Pipeline {
         }
     }
 
+    pub(crate) fn set_monitors(&mut self, monitors: Vec<Monitor>) {
+        self.monitors = monitors;
+        self.surface = None;
+    }
+
     pub(crate) fn send(
         &mut self,
         frame: &BitmapUpdate,
         h264: Option<&[u8]>,
         sender: &UnboundedSender<ServerEvent>,
-    ) -> bool {
-        let Some(mut server) = self.handle.as_ref().and_then(|handle| handle.lock().ok()) else {
-            return false;
-        };
+    ) -> Option<u32> {
+        let mut server = self.handle.as_ref()?.lock().ok()?;
         if self.state(&server) != Status::Ready {
-            return false;
+            return None;
         }
         let DesktopSize { width, height } = crate::desktop_size(frame);
         self.surface = self.surface.filter(|&id| server.get_surface(id).is_some());
-        if server.output_dimensions() != (width, height)
+        if self.surface.is_none() && !self.monitors.is_empty() {
+            server.resize_with_monitors(width, height, self.monitors.clone());
+        } else if server.output_dimensions() != (width, height)
             || (self.surface.is_none() && server.surface_ids().next().is_some())
         {
             server.resize(width, height);
@@ -145,30 +174,26 @@ impl Pipeline {
         let surface = match self.surface {
             Some(id) => id,
             None => {
-                let Some(id) = server.create_surface(width, height) else {
-                    return false;
-                };
+                let id = server.create_surface(width, height)?;
                 self.surface = Some(id);
                 if !server.map_surface_to_output(id, 0, 0) {
-                    return false;
+                    return None;
                 }
                 id
             }
         };
         let timestamp = self.started.elapsed().as_millis() as u32;
         // CapsConfirm is irreversible. If both encoders fail, stay on the negotiated channel.
-        let queued = if let Some(packet) = h264 {
+        let frame_id = if let Some(packet) = h264 {
             let region = Avc420Region::full_frame(width, height, 22);
             server
                 .try_send_avc420_frame(surface, packet, &[region], timestamp)
-                .is_ok()
+                .ok()?
         } else {
-            server
-                .send_uncompressed_frame(surface, &frame.data, width, height, timestamp)
-                .is_some()
+            server.send_uncompressed_frame(surface, &frame.data, width, height, timestamp)?
         };
-        if !queued || !flush(&mut server, sender) {
-            return false;
+        if !flush(&mut server, sender) {
+            return None;
         }
 
         // With ACKs suspended IronRDP tracks no frames. Bound the unbounded event
@@ -176,9 +201,9 @@ impl Pipeline {
         if server.frames_in_flight() == 0 {
             let (tx, rx) = oneshot::channel();
             self.dispatched = Some(rx);
-            return sender.send(ServerEvent::GetLocalAddr(tx)).is_ok();
+            sender.send(ServerEvent::GetLocalAddr(tx)).ok()?;
         }
-        true
+        Some(frame_id)
     }
 }
 

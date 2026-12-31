@@ -72,7 +72,7 @@ use signal_hook::{
     consts::{SIGINT, SIGTERM, SIGUSR1},
     low_level::pipe,
 };
-use winnerboard_core::DisplayId;
+use winnerboard_core::{DeviceMode, DisplayId};
 use wm::WindowManager;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -112,6 +112,7 @@ struct State {
     #[cfg(feature = "tty")]
     consent_pen: bool,
     component_dir: Option<PathBuf>,
+    companion: Option<protocol::Companion>,
     socket_name: std::ffi::OsString,
     annotation: Option<desktop::Annotation>,
     hub_config: Option<PathBuf>,
@@ -133,6 +134,7 @@ struct State {
     transitions: animation::Transitions,
     panel_clip: Option<Vec<Rectangle<i32, Logical>>>,
     home: bool,
+    pointer_profiles: std::collections::BTreeMap<String, winnerboard_core::PointerOptions>,
     writer: Option<winnerboard_session::persistence::Writer>,
     service: Option<desktop::Service>,
     lock: lock::Lock,
@@ -151,6 +153,7 @@ struct State {
     #[cfg(feature = "tty")]
     tablet: devices::Tablet,
     redraw: bool,
+    primary_pending: bool,
     running: bool,
 }
 
@@ -181,6 +184,26 @@ fn display_id(value: std::ffi::OsString) -> Result<DisplayId> {
 }
 
 impl State {
+    fn refresh_limit(&self, primary: bool) -> i32 {
+        if primary
+            && self.desktop.settings.device_mode == DeviceMode::Paper
+            && !self.lock.active()
+            && !self.lock_requested
+            && !self.locker_running
+            && self.consent.is_none()
+        {
+            15_000
+        } else if self.desktop.constrained || self.desktop.system.power_saver == Some(true) {
+            if self.idle.last_activity.elapsed() < Duration::from_secs(1) {
+                60_000
+            } else {
+                30_000
+            }
+        } else {
+            i32::MAX
+        }
+    }
+
     fn x11_ready(&mut self, x11: x11::X11) {
         self.x11_starting = false;
         self.x11 = Some(x11);
@@ -210,19 +233,20 @@ fn main() -> Result<()> {
     let mut allow_system = false;
     let mut hub_config = None;
     let mut contacts = None;
+    let mut handwriting = None;
     let mut allow_network = false;
     let mut metrics = false;
     let mut xwayland = false;
     let mut extended = Vec::new();
-    let mut scale = 100;
-    let mut rotation = 0;
+    let mut scale = None;
+    let mut rotation = None;
     let mut cutouts = Vec::new();
     let mut rdp = false;
     let mut rdp_session = false;
     let mut agent_socket = None;
     let mut agent_permissions = None;
     let mut component_dir = None;
-    let mut rdp_output = None;
+    let mut rdp_outputs = Vec::new();
     let mut rdp_input = None;
     let mut rdp_audio = None;
     let mut rdp_clipboard = false;
@@ -260,17 +284,23 @@ fn main() -> Result<()> {
                 value()?.to_str().ok_or("expected X,Y,WIDTH,HEIGHT")?,
             )?),
             Some("--scale") => {
-                scale = value()?.to_str().ok_or("expected scale percent")?.parse()?
+                scale = Some(value()?.to_str().ok_or("expected scale percent")?.parse()?)
             }
             Some("--rotate") => {
-                rotation = value()?
-                    .to_str()
-                    .ok_or("expected rotation in degrees")?
-                    .parse()?
+                rotation = Some(
+                    value()?
+                        .to_str()
+                        .ok_or("expected rotation in degrees")?
+                        .parse()?,
+                )
             }
             Some("--rdp") => rdp = true,
             Some("--rdp-session") => rdp_session = true,
-            Some("--rdp-output") => rdp_output = Some(display_id(value()?)?),
+            Some("--rdp-output") if rdp_outputs.is_empty() => {
+                for name in value()?.to_str().ok_or("expected WB-N")?.split(',') {
+                    rdp_outputs.push(display_id(name.into())?);
+                }
+            }
             Some("--rdp-clipboard") => rdp_clipboard = true,
             Some("--rdp-avc") => rdp_avc = true,
             Some("--rdp-audio") => rdp_audio = Some(value()?),
@@ -283,6 +313,7 @@ fn main() -> Result<()> {
             Some("--locker") => locker = Some(PathBuf::from(value()?)),
             Some("--shell") => bundle = Some(PathBuf::from(value()?)),
             Some("--fallback-shell") => fallback = Some(PathBuf::from(value()?)),
+            Some("--handwriting") => handwriting = Some(PathBuf::from(value()?)),
             Some("--input-method") => clients.push((Role::InputMethod, value()?)),
             Some("--on-screen-keyboard") => clients.push((
                 Role::Keyboard,
@@ -306,7 +337,7 @@ fn main() -> Result<()> {
             Some("--size") => size = Some(dimensions(value()?)?),
             Some("--help") => {
                 println!(
-                    "winnerboard [--metrics] [--tty [--power-client PROGRAM] | --headless [--size WIDTHxHEIGHT] [--output-manager PROGRAM]] [--extend WIDTHxHEIGHT] [--cutout X,Y,WIDTH,HEIGHT] [--scale PERCENT] [--rotate DEGREES] [--capture-client PROGRAM | --capture-output WB-N PROGRAM] [--rdp [--rdp-output WB-N] [--rdp-session] [--rdp-input keyboard,pointer,touch,pen,resize] [--rdp-avc] [--rdp-clipboard] [--rdp-audio NAME.monitor]] [--shell BUNDLE.pkb [--watch-shell] [--allow-launch] [--allow-previews] [--allow-annotations] [--allow-system] [--allow-documents] [--contacts FILE] [--hub-config FILE [--allow-network]] [--components DIRECTORY] [--agent-socket NAME --agent-permissions status,windows,desks,display,tasks,commands] [--fallback-shell DEFAULT.pkb]] [--xwayland] [--input-method PROGRAM | --on-screen-keyboard] [--workspace-client PROGRAM] [--clipboard-client PROGRAM] [--locker PROGRAM]"
+                    "winnerboard [--metrics] [--tty [--power-client PROGRAM] | --headless [--size WIDTHxHEIGHT] [--output-manager PROGRAM]] [--extend WIDTHxHEIGHT] [--cutout X,Y,WIDTH,HEIGHT] [--scale PERCENT] [--rotate DEGREES] [--capture-client PROGRAM | --capture-output WB-N PROGRAM] [--rdp [--rdp-output WB-N[,...]] [--rdp-session] [--rdp-input keyboard,pointer,touch,pen,resize] [--rdp-avc] [--rdp-clipboard] [--rdp-audio NAME.monitor]] [--shell BUNDLE.pkb [--watch-shell] [--allow-launch] [--allow-previews] [--allow-annotations] [--allow-system] [--allow-documents] [--contacts FILE] [--hub-config FILE] [--components DIRECTORY] [--allow-network] [--agent-socket NAME --agent-permissions status,windows,desks,display,tasks,commands,selection] [--fallback-shell DEFAULT.pkb]] [--xwayland] [--input-method PROGRAM] [--on-screen-keyboard [--handwriting PROGRAM]] [--workspace-client PROGRAM] [--clipboard-client PROGRAM] [--locker PROGRAM]"
                 );
                 return Ok(());
             }
@@ -320,13 +351,16 @@ fn main() -> Result<()> {
     if !tty && clients.iter().any(|(role, _)| *role == Role::PowerManager) {
         return Err("--power-client requires --tty".into());
     }
-    if clients
-        .iter()
-        .filter(|(role, _)| matches!(role, Role::Keyboard | Role::InputMethod))
-        .count()
-        > 1
+    let count = |role| clients.iter().filter(|(r, _)| *r == role).count();
+    if count(Role::Keyboard) > 1 || count(Role::InputMethod) > 1 {
+        return Err("Select at most one input method and one on-screen keyboard".into());
+    }
+    let companion = count(Role::Keyboard) == 1 && count(Role::InputMethod) == 1;
+    if handwriting
+        .as_ref()
+        .is_some_and(|path| !path.is_absolute() || companion || count(Role::Keyboard) != 1)
     {
-        return Err("Select a single --input-method or --on-screen-keyboard".into());
+        return Err("--handwriting requires an absolute program path and --on-screen-keyboard without --input-method".into());
     }
     if !headless && (size.is_some() || clients.iter().any(|(role, _)| *role == Role::OutputManager))
     {
@@ -338,12 +372,29 @@ fn main() -> Result<()> {
             .any(|(role, _)| matches!(role, Role::Capture | Role::CaptureOutput(_)));
     if !rdp
         && (rdp_input.is_some()
-            || rdp_output.is_some()
+            || !rdp_outputs.is_empty()
             || rdp_audio.is_some()
             || rdp_clipboard
             || rdp_avc)
     {
         return Err("RDP permissions require --rdp".into());
+    }
+    if rdp_outputs.is_empty() {
+        rdp_outputs.push(DisplayId(1));
+    }
+    let explicit_display = [size.is_some(), scale.is_some(), rotation.is_some()];
+    let scale = scale.unwrap_or(100);
+    let rotation = rotation.unwrap_or(0);
+    if rdp_outputs.len() > 1
+        && (!rdp_session
+            || scale != 100
+            || rotation != 0
+            || !rdp_avc
+                && rdp_input
+                    .as_deref()
+                    .is_some_and(|v| v.split(',').any(|s| s == "resize")))
+    {
+        return Err("Multiple RDP outputs require a dedicated login at 100% without rotation; resize requires --rdp-avc".into());
     }
     if rdp_session
         && (!headless
@@ -354,9 +405,13 @@ fn main() -> Result<()> {
                     .split(',')
                     .any(|g| matches!(g, "keyboard" | "pointer" | "touch" | "pen"))
             })
-            || rdp_output.is_some_and(|id| id != DisplayId(1))
+            || rdp_outputs.len() != 1 + extended.len()
+            || rdp_outputs.len() > 4
+            || rdp_outputs
+                .iter()
+                .enumerate()
+                .any(|(i, id)| id.0 != i as u32 + 1)
             || !clients.is_empty()
-            || !extended.is_empty()
             || rdp_clipboard
             || rdp_audio.is_some()
             || annotations
@@ -380,8 +435,8 @@ fn main() -> Result<()> {
             return Err("Agent access requires both --agent-socket and --agent-permissions".into());
         }
     };
-    if allow_network && hub_config.is_none() {
-        return Err("Hub network access requires --hub-config".into());
+    if allow_network && hub_config.is_none() && component_dir.is_none() {
+        return Err("Network access requires --hub-config or --components".into());
     }
     if (fallback.is_some()
         || launch
@@ -402,7 +457,7 @@ fn main() -> Result<()> {
     let handle = display.handle();
     OutputManagerState::new_with_xdg_output::<State>(&handle);
     ViewporterState::new::<State>(&handle);
-    protocol::init(&handle);
+    protocol::init(&handle, companion);
     icon::init(&handle);
     let mut events = EventLoop::<State>::try_new()?;
     for signal in [SIGINT, SIGTERM, SIGUSR1] {
@@ -492,9 +547,11 @@ fn main() -> Result<()> {
             ..Default::default()
         },
         component_dir,
+        companion: None,
         panel_clip: None,
         transitions: animation::Transitions::default(),
         home: false,
+        pointer_profiles: Default::default(),
         writer: None,
         service: None,
         hub_config,
@@ -520,24 +577,36 @@ fn main() -> Result<()> {
         #[cfg(feature = "tty")]
         tablet: devices::Tablet::default(),
         redraw: true,
+        primary_pending: false,
         running: true,
     };
 
     if size.is_some() || scale != 100 || rotation != 0 {
         let size = size.unwrap_or_else(|| state.output.current_mode().unwrap().size);
-        state.change_display(
-            &mut backend,
-            DisplayId(1),
-            [size.w, size.h],
-            scale,
-            rotation,
-            None,
+        state.configure_displays(
+            Some(&mut backend),
+            &[winnerboard_core::DisplayConfig {
+                id: DisplayId(1),
+                size: [size.w, size.h],
+                scale,
+                rotation,
+                refresh: None,
+                position: None,
+            }],
         )?;
     }
     if !cutouts.is_empty() {
         occlusion::install(&state.output, cutouts)?;
         state.wm.resize(&state.output, None);
         state.recheck_pointer();
+    }
+    if rdp_outputs.len() > 1 {
+        let monitors = std::iter::once(&state.output.current_mode().unwrap().size)
+            .chain(&extended)
+            .map(|s| [s.w as u16, s.h as u16])
+            .collect::<Vec<_>>();
+        winnerboard_core::rdp_desktop_size(&monitors).ok_or("Invalid RDP desktop size")?;
+        state.extra.login_monitors = rdp_outputs.len() as u32;
     }
     println!("WAYLAND_DISPLAY={}", socket_name.display());
     events.handle().insert_source(socket, |stream, _, state| {
@@ -563,7 +632,6 @@ fn main() -> Result<()> {
         }
         while state.running && state.x11_starting {
             events.dispatch(None, &mut state)?;
-            state.metrics.input_dispatched(state.redraw);
             display.dispatch_clients(&mut state)?;
             display.flush_clients()?;
         }
@@ -583,8 +651,9 @@ fn main() -> Result<()> {
             state.desktop.message = Some("Agent unavailable".into());
         }
     };
-    if bundle.is_some() {
-        let start = state.restore_desktop();
+    let start = bundle.as_ref().map(|_| state.restore_desktop());
+    state.restore_outputs(&mut backend, extended, explicit_display, capture)?;
+    if let Some(start) = start {
         let (failed, errors) = make_ping()?;
         events.handle().insert_source(errors, |_, _, state| {
             if state.desktop.message.as_deref() != Some("Could not save desktop") {
@@ -600,9 +669,6 @@ fn main() -> Result<()> {
             .ok();
         start_services(&mut state, &events, start);
     }
-    for size in extended {
-        state.extend(size, None)?;
-    }
     for (role, program) in clients {
         if let Role::CaptureOutput(id) = role
             && id != DisplayId(1)
@@ -610,7 +676,15 @@ fn main() -> Result<()> {
         {
             return Err("Unknown capture output".into());
         }
-        if let Err(error) = state.launch(Command::new(program), role, &events) {
+        let mut command = Command::new(program);
+        if role == Role::Keyboard {
+            if companion {
+                state.attach_companion(&mut command, &events)?;
+            } else if let Some(path) = &handwriting {
+                command.arg("--handwriting").arg(path);
+            }
+        }
+        if let Err(error) = state.launch(command, role, &events) {
             let service = match role {
                 Role::InputMethod => "Input method",
                 Role::Keyboard => "On-screen keyboard",
@@ -626,7 +700,7 @@ fn main() -> Result<()> {
     if rdp {
         state.start_rdp(
             &events,
-            rdp_output.unwrap_or(DisplayId(1)),
+            rdp_outputs[0],
             rdp_input,
             rdp_audio,
             rdp_clipboard,
@@ -650,33 +724,15 @@ fn main() -> Result<()> {
     let mut last_failure = None;
     let start = Instant::now();
     let mut next_frame = start;
-    let mut primary_pending = false;
     let mut save_deadline = None;
     while state.running {
-        let refresh_limit =
-            if state.desktop.constrained || state.desktop.system.power_saver == Some(true) {
-                if state.idle.last_activity.elapsed() < Duration::from_secs(1) {
-                    60_000
-                } else {
-                    30_000
-                }
-            } else {
-                i32::MAX
-            };
-        let refresh = state
-            .output
-            .current_mode()
-            .unwrap()
-            .refresh
-            .max(state.extra.physical_refresh().unwrap_or(1))
-            .min(refresh_limit);
-        let frame_interval = Duration::from_secs_f64(1000.0 / f64::from(refresh));
         let mut timeout = if state.redraw {
             Some(Duration::ZERO)
-        } else if primary_pending {
+        } else if state.primary_pending {
             Some(next_frame.saturating_duration_since(Instant::now()))
         } else {
-            (shell.is_some() && state.wm.changed && !state.lock.active()).then_some(frame_interval)
+            (shell.is_some() && state.wm.changed && !state.lock.active())
+                .then(|| outputs::frame_interval(&state.output, state.refresh_limit(true)))
         };
         for deadline in [
             state.extra.deadline(),
@@ -698,7 +754,6 @@ fn main() -> Result<()> {
             timeout = Some(timeout.map_or(wait, |frame| frame.min(wait)));
         }
         events.dispatch(timeout, &mut state)?;
-        state.metrics.input_dispatched(state.redraw);
         display.dispatch_clients(&mut state)?;
         state.release_timers();
         state.fire_frame_menu();
@@ -769,6 +824,7 @@ fn main() -> Result<()> {
         state.popups.cleanup();
         layer_map_for_output(&state.output).cleanup();
         state.sync_keyboard_area();
+        state.sync_companion();
         state.workspaces.sync(
             &state.handle,
             &state.wm.desks,
@@ -828,19 +884,21 @@ fn main() -> Result<()> {
             .take_if(|deadline| now >= *deadline)
             .is_some()
         {
-            primary_pending = true;
+            state.primary_pending = true;
         }
         if std::mem::take(&mut state.redraw) {
-            primary_pending = true;
+            state.primary_pending = true;
             state.extra.request_frames(!state.lock.active());
         }
-        let primary_due = primary_pending && now >= next_frame;
+        let primary_due = state.primary_pending && now >= next_frame;
         let extra_due = state
             .extra
             .deadline()
             .is_some_and(|deadline| now >= deadline);
         if primary_due {
+            let frame_interval = outputs::frame_interval(&state.output, state.refresh_limit(true));
             state.metrics.begin(now, frame_interval);
+            next_frame = now + frame_interval;
             if state.wm.slide.is_animating() && state.reduce_motion() {
                 state.wm.reset_slide();
             }
@@ -852,21 +910,19 @@ fn main() -> Result<()> {
         if primary_due || extra_due {
             state.wm.refresh_desks();
             state.scale_changed();
+            let physical_due = state.extra.schedule_frames(now, state.refresh_limit(false));
+            if primary_due || physical_due {
+                backend.draw(&mut state, primary_due)?;
+                state.frame(now - start, primary_due);
+            }
         }
         if primary_due {
-            backend.draw(&mut state)?;
-            state.frame(now - start);
             state.metrics.end(Instant::now());
-            next_frame = now + frame_interval;
-            primary_pending = state.wm.slide.is_animating()
-                || animation::moving(&state.output)
-                || state
-                    .extra
-                    .outputs()
-                    .any(|(output, id)| state.extra.physical_desk(id) && animation::moving(output));
+            state.primary_pending =
+                state.wm.slide.is_animating() || animation::moving(&state.output);
         }
         if extra_due {
-            state.draw_extra(now, now - start, refresh_limit)?;
+            state.draw_extra(now - start)?;
         }
         display.flush_clients()?;
     }

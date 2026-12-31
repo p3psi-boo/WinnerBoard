@@ -161,6 +161,35 @@
               EOF
                 chmod +x "$out/bin/$program"
               done
+              cat > "$out/bin/winnerboard-background" <<'EOF'
+              #!${pkgs.runtimeShell}
+              if [ "$WINNERBOARD_QOS" != true ]; then
+                exec "$@"
+              fi
+              if ! group=$(${pkgs.coreutils}/bin/env -u DBUS_SESSION_BUS_ADDRESS \
+                  ${pkgs.systemd}/bin/systemctl --user show -p ControlGroup --value -- -.slice </dev/null 2>/dev/null) ||
+                  [[ "$group" != /* ]] ||
+                  ! read -r controllers 2>/dev/null < "/sys/fs/cgroup$group/cgroup.controllers"; then
+                exec "$@"
+              fi
+              for controller in cpu memory io; do
+                if [[ " $controllers " != *" $controller "* ]]; then
+                  exec "$@"
+                fi
+              done
+              if [[ -v DBUS_SESSION_BUS_ADDRESS ]]; then
+                export WINNERBOARD_PRIVATE_BUS="$DBUS_SESSION_BUS_ADDRESS"
+                unset DBUS_SESSION_BUS_ADDRESS
+                set -- ${pkgs.runtimeShell} -c '
+                  export DBUS_SESSION_BUS_ADDRESS="$WINNERBOARD_PRIVATE_BUS"
+                  unset WINNERBOARD_PRIVATE_BUS
+                  exec "$@"
+                ' winnerboard-background "$@"
+              fi
+              exec ${pkgs.systemd}/bin/systemd-run --user --scope --quiet --expand-environment=no --slice=background.slice \
+                -p CPUQuota=50% -p CPUWeight=20 -p IOWeight=20 -p MemoryHigh=512M -p MemoryMax=1G -- "$@"
+              EOF
+              chmod +x "$out/bin/winnerboard-background"
             '';
             meta.mainProgram = "winnerboard";
           };

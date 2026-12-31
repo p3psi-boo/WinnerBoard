@@ -184,6 +184,7 @@ fn validate(path: &Path) -> Result<()> {
                 kind: DisplayKind::Virtual,
                 size: size.map(|v| v as i32),
                 logical: size.map(|v| v as i32),
+                position: [0, 0],
                 usable: [0, 0, size[0] as i32, size[1] as i32],
                 workspace: WorkspaceId(1),
                 scale: 100,

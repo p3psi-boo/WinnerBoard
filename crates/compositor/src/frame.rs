@@ -309,6 +309,7 @@ struct Style {
 impl Style {
     fn paint(&self) -> crate::Result<MemoryRenderBuffer> {
         let Appearance {
+            accent,
             dark,
             large_text,
             contrast,
@@ -379,7 +380,12 @@ impl Style {
         ctx.fill()?;
         let hover = || {
             let alpha = if self.pressed { 0.26 } else { 0.12 };
-            if dark {
+            if let Some(rgb) = accent
+                && !contrast
+            {
+                let [r, g, b] = rgb.map(|channel| f64::from(channel) / 255.);
+                ctx.set_source_rgba(r, g, b, alpha);
+            } else if dark {
                 ctx.set_source_rgba(0.60, 0.96, 0.89, alpha);
             } else {
                 ctx.set_source_rgba(0.02, 0.30, 0.34, alpha);
@@ -462,7 +468,20 @@ impl Style {
                 ctx.paint()?;
                 ctx.restore()?;
             } else {
-                if dark && self.focused {
+                if let Some(rgb) = accent
+                    && self.focused
+                    && !contrast
+                {
+                    let [r, g, b] = rgb.map(|channel| {
+                        let value = f64::from(channel) / 255.;
+                        if dark {
+                            0.65 + value * 0.35
+                        } else {
+                            value * 0.45
+                        }
+                    });
+                    ctx.set_source_rgb(r, g, b);
+                } else if dark && self.focused {
                     ctx.set_source_rgb(0.60, 0.96, 0.89);
                 } else if dark {
                     ctx.set_source_rgb(0.80, 0.84, 0.88);

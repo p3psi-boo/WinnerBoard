@@ -88,10 +88,10 @@ impl Handler {
         self.0.lock().unwrap().resize
     }
 
-    pub fn resize(&self, width: u32, height: u32) {
+    pub fn display_control(&self, event: RemoteInput) {
         let state = self.0.lock().unwrap();
         if state.resize && state.connection.is_some() {
-            send(&state.socket, RemoteInput::Resize { width, height });
+            send(&state.socket, event);
         }
     }
 

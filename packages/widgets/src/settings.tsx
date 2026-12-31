@@ -1,10 +1,10 @@
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import { Text, View } from "@pocketjs/framework/solid/components";
 import {
-  accent, activateWorkspace, activeDisplay, activeWorkspace, desktop, displays, onShellKey,
-  request, showPage, textField, workspaces, type Desktop, type Display, type ServiceAccess, type Widget,
+  DEFAULT_GESTURES, accent, activateWorkspace, activeDisplay, activeWorkspace, desktop, displays, onShellKey,
+  request, showPage, textField, workspaces, type Desktop, type Display, type GestureBindings, type PointerOptions, type ServiceAccess, type Widget,
 } from "@winnerboard/sdk";
-import { Icon, TouchButton, type SymbolName } from "@winnerboard/ui";
+import { AccentFill, Icon, TouchButton, type SymbolName } from "@winnerboard/ui";
 import { Rows, clip, nextIndex, reveal, type Area } from "./panel";
 
 export const widgetNames: Record<Widget, string> = {
@@ -63,6 +63,7 @@ function Options(props: Area & { items: readonly Option[]; section: string; back
               : dark() ? "w-full flex-row items-center justify-between rounded-[16] bg-slate-800"
                 : "w-full flex-row items-center justify-between rounded-[16] bg-white"}
               style={{ height: row() - 6 }}>
+              <AccentFill selected={item === props.items[selected()]} tint radius={16} />
               <View focusable={!!item.run} onPress={() => item.run?.()} class="h-full flex-row pl-3 gap-3 items-center"
                 style={{ width: props.width - (item.step ? 96 : 0) }}>
                 <Show when={item.icon}>{icon => <Icon name={icon()} size={26} />}</Show>
@@ -193,6 +194,22 @@ function displaySettings(screen: Display): Option[] {
     rows.push({ title: "Usable area", value: screen.usable.slice(2).join(" x ") });
   }
   if (id !== activeDisplay()?.id) {
+    const others = displays().filter(d => d.id !== id);
+    if (others.length) {
+      const right = others.reduce((a, b) => a.position[0] + a.logical[0] >= b.position[0] + b.logical[0] ? a : b);
+      const left = others.reduce((a, b) => a.position[0] <= b.position[0] ? a : b);
+      const top = others.reduce((a, b) => a.position[1] <= b.position[1] ? a : b);
+      const bottom = others.reduce((a, b) => a.position[1] + a.logical[1] >= b.position[1] + b.logical[1] ? a : b);
+      const positions: [number, number][] = [
+        [right.position[0] + right.logical[0], right.position[1]],
+        [bottom.position[0], bottom.position[1] + bottom.logical[1]],
+        [left.position[0] - screen.logical[0], left.position[1]],
+        [top.position[0], top.position[1] - screen.logical[1]],
+      ];
+      const index = positions.findIndex(([x, y]) => screen.position[0] === x && screen.position[1] === y);
+      rows.push({ title: "Position", value: ["Right", "Below", "Left", "Above"][index] ?? screen.position.join(", "),
+        step: d => request({ setDisplay: { ...mode, position: positions[(Math.max(index, 0) + d + 4) % 4] } }) });
+    }
     const available = workspaces().filter(w => w.id === current?.id || !displays().some(screen => screen.workspace === w.id));
     if (current && available.length > 1) {
       rows.push({ title: "Desk", value: current.name, step: d => request({ assignDisplay: { id, workspace: cycle(available, current, d).id } }) });
@@ -238,6 +255,7 @@ export function PenTools(props: Area) {
 
 function settingsMenu(display?: number) {
   const [screen, setScreen] = createSignal(display);
+  const [pointer, setPointer] = createSignal(0);
   const [widget, setWidget] = createSignal<Widget>();
   const [revoking, setRevoking] = createSignal<ServiceAccess | "clipboardService">();
   const back = () => {
@@ -258,8 +276,9 @@ function settingsMenu(display?: number) {
           windows: "Read titles and focus windows",
           desks: "Read and switch desks",
           display: "Create virtual displays",
-          tasks: "Publish task updates",
+          tasks: "Publish tasks and request decisions",
           commands: "List commands in Launcher",
+          selection: "Receive text you confirm each time",
         };
         const rows: Option[] = [
           { title: "Local process " + agent.pid, value: agent.allowed ? "Connected" : "Requesting access" },
@@ -274,31 +293,79 @@ function settingsMenu(display?: number) {
         const paper = s.deviceMode === "paper";
         const theme = state.components.map(c => c.entry).find(e => e.mount === "theme");
         const rows: Option[] = [
-          { title: "Device mode", value: { auto: "Automatic", compact: "Single window", desktop: "Desktop", paper: "E-ink" }[s.deviceMode],
+          { title: "Device mode", value: { auto: state.tabletMode ? "Automatic (tablet)" : "Automatic", compact: "Single window", desktop: "Desktop", paper: "E-ink" }[s.deviceMode],
             step: d => request({ setDeviceMode: cycle(modes, s.deviceMode, d) }) },
         ];
         if (!paper && !theme) rows.push({ title: "Dark theme", checked: s.dark, run: () => request({ dark: !s.dark }) });
         if (!paper && !theme?.highContrast) rows.push({ title: "High contrast", checked: s.highContrast, run: () => request({ highContrast: !s.highContrast }) });
         if (!theme?.largeText) rows.push({ title: "Large text", checked: s.largeText, run: () => request({ largeText: !s.largeText }) });
         if (!paper && !theme?.reduceMotion) rows.push({ title: "Reduce motion", checked: s.reduceMotion, run: () => request({ reduceMotion: !s.reduceMotion }) });
-        if (state.componentsAvailable) rows.push(
-          { title: "Signed components", checked: s.useComponents, run: () => request({ useComponents: !s.useComponents }) },
-          ...state.components.map(c => ({ title: c.id, value: c.entry.mount + " / v" + c.version })),
-        );
+        if (state.componentsAvailable) {
+          rows.push({ title: "Signed components", checked: s.useComponents, run: () => request({ useComponents: !s.useComponents }) });
+          if (s.useComponents) {
+            for (const id of [...state.components.map(c => c.id), ...s.disabledComponents].sort()) {
+              const active = state.components.find(c => c.id === id);
+              rows.push({ title: id, value: active && active.entry.mount + " / v" + active.version, checked: !!active,
+                run: () => request({ setComponent: { id, enabled: !active } }) });
+            }
+          }
+        }
         return rows;
       }
       case "Input": {
+        const physical = activeDisplay()?.kind === "physical";
+        const g = s.gestures;
+        const edge = ["off", "controls", "notifications", "launcher", "hub", "overview"] as const;
+        const binding = <K extends Exclude<keyof GestureBindings, "pinchLauncher">>(
+          title: string, key: K, choices: readonly GestureBindings[K][],
+        ): Option => ({
+          title, value: g[key][0].toUpperCase() + g[key].slice(1),
+          step: d => request({ gestures: { ...g, [key]: cycle(choices, g[key], d) } }),
+        });
         const rows: Option[] = [
+          binding("Top edge", "top", edge),
+          binding("Home swipe", "home", edge),
+          binding("Right edge", "right", edge),
           { title: "Bottom swipe", value: s.workspaceSwipe ? "Switch desks" : "Recent windows", run: () => request({ workspaceSwipe: !s.workspaceSwipe }) },
           { title: "Edge width", value: s.edgeWidth + " px", step: d => request({ edgeWidth: clamp(s.edgeWidth + d * 4, 8, 32) }) },
           { title: "Overview hold", value: s.overviewDelay + " ms", step: d => request({ overviewDelay: clamp(s.overviewDelay + d * 50, 150, 750) }) },
           { title: "Full-screen edges", value: s.fullscreenGestures ? "Normal" : "Handle only",
             run: () => request({ fullscreenGestures: !s.fullscreenGestures }) },
         ];
-        if (s.workspaceSwipe || s.edgeWidth !== 16 || s.overviewDelay !== 300 || !s.fullscreenGestures) {
+        if (physical) {
+          const horizontal = ["auto", "windows", "desks", "strip", "application"] as const;
+          const vertical = [...horizontal, "overview"] as const;
+          rows.push(
+            binding("3-finger horizontal", "threeHorizontal", horizontal),
+            binding("3-finger vertical", "threeVertical", vertical),
+            binding("4-finger horizontal", "fourHorizontal", horizontal),
+            binding("4-finger vertical", "fourVertical", vertical),
+            { title: "Pinch for launcher", checked: g.pinchLauncher,
+              run: () => request({ gestures: { ...g, pinchLauncher: !g.pinchLauncher } }) },
+          );
+        }
+        if (s.workspaceSwipe || s.edgeWidth !== 16 || s.overviewDelay !== 300 || !s.fullscreenGestures
+          || (Object.keys(DEFAULT_GESTURES) as (keyof GestureBindings)[]).some(key => g[key] !== DEFAULT_GESTURES[key])) {
           rows.push({ title: "Reset gestures", run: () => request("resetGestures") });
         }
-        const physical = activeDisplay()?.kind === "physical";
+        if (physical && state.pointers.length) {
+          const device = state.pointers.find(p => p.id === pointer());
+          rows.push({ title: "Pointer device", value: device ? (device.touchpad ? "Touchpad " : "Mouse ") + device.id : "Defaults",
+            step: d => setPointer(cycle([0, ...state.pointers.map(p => p.id)], device?.id ?? 0, d)) });
+          if (device) {
+            const { id, values: v } = device;
+            const set = (options: Partial<PointerOptions>) => request({ setPointer: { id, options } });
+            const { speed, scrollSpeed } = v;
+            if (speed != null) rows.push({ title: "Pointer speed", value: String(speed), step: d => set({ speed: clamp(speed + d * 10, -100, 100) }) });
+            if (scrollSpeed != null) rows.push({ title: "Scroll speed", value: scrollSpeed + "%", step: d => set({ scrollSpeed: clamp(scrollSpeed + d * 25, 25, 300) }) });
+            if (v.naturalScroll != null) rows.push({ title: "Natural scrolling", checked: v.naturalScroll, run: () => set({ naturalScroll: !v.naturalScroll }) });
+            if (v.tap != null) rows.push({ title: "Tap to click", checked: v.tap, run: () => set({ tap: !v.tap }) });
+            if (v.disableWhileTyping != null) rows.push({ title: "Disable while typing", checked: v.disableWhileTyping, run: () => set({ disableWhileTyping: !v.disableWhileTyping }) });
+            if (v.threeFingerDrag != null) rows.push({ title: "Three-finger drag", checked: v.threeFingerDrag, run: () => set({ threeFingerDrag: !v.threeFingerDrag }) });
+            if (device.customized) rows.push({ title: "Use defaults", value: device.persistent ? undefined : "Session only", run: () => set({}) });
+            return rows;
+          }
+        }
         rows.push(
           { title: physical ? "Touchpad scroll speed" : "Scroll speed", value: s.scrollSpeed + "%", step: d => request({ scrollSpeed: clamp(s.scrollSpeed + d * 25, 25, 300) }) },
           { title: "Pen only", checked: s.penOnly, run: () => request({ penOnly: !s.penOnly }) },
@@ -381,7 +448,7 @@ function settingsMenu(display?: number) {
           ["contacts", "Contact search", state.canSearchContacts],
           ["previews", "Window previews", state.previews],
           ["annotations", "Screenshot notes", state.canAnnotate],
-          ["network", "Home Assistant network", state.canNetwork],
+          ["network", "Network sources", state.canNetwork],
           ["hub", "Hub sources", state.hubAvailable],
           ["launch", "Start applications", state.canLaunch],
         ];

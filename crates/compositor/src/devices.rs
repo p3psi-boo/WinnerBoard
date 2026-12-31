@@ -4,8 +4,9 @@ use smithay::{
     backend::{
         input::{
             ButtonState, Device, DeviceCapability, Event, InputEvent, PointerButtonEvent,
-            ProximityState, TabletToolButtonEvent, TabletToolDescriptor, TabletToolEvent,
-            TabletToolProximityEvent, TabletToolTipEvent, TabletToolTipState,
+            ProximityState, Switch, SwitchState, SwitchToggleEvent, TabletToolButtonEvent,
+            TabletToolDescriptor, TabletToolEvent, TabletToolProximityEvent, TabletToolTipEvent,
+            TabletToolTipState,
         },
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         session::{Session, libseat::LibSeatSession},
@@ -18,10 +19,17 @@ use smithay::{
         wayland_server::{DisplayHandle, protocol::wl_surface::WlSurface},
     },
     utils::SERIAL_COUNTER,
-    wayland::tablet_manager::{
-        TabletDescriptor, TabletManagerState, TabletSeatHandler, TabletSeatTrait, TabletToolHandle,
+    wayland::{
+        compositor::with_states,
+        shell::xdg::XdgToplevelSurfaceData,
+        tablet_manager::{
+            TabletDescriptor, TabletManagerState, TabletSeatHandler, TabletSeatTrait,
+            TabletToolHandle,
+        },
     },
 };
+
+use winnerboard_core::{PointerInfo, PointerOptions};
 
 use crate::{Result, State, frame::Part};
 
@@ -44,31 +52,78 @@ pub fn attach(session: LibSeatSession, events: &EventLoop<State>) -> Result<Libi
         .handle()
         .insert_source(
             LibinputInputBackend::new(context.clone()),
-            |event, _, state| state.device_event(event),
+            |event, _, state| {
+                let pending = std::mem::take(&mut state.redraw);
+                state.device_event(event);
+                if state.metrics.enabled
+                    && !state
+                        .tablet
+                        .active
+                        .values()
+                        .any(|tool| tool.tip_down && tool.surface.is_some())
+                {
+                    state.metrics.pen.end_contact();
+                }
+                state.metrics.input_dispatched(state.redraw);
+                state.redraw |= pending;
+            },
         )
         .map_err(|err| err.error)?;
     Ok(context)
+}
+
+struct Pointer {
+    device: PointerDevice,
+    id: u32,
+    touchpad: bool,
+    key: Option<String>,
+    temporary: PointerOptions,
+    scroll_speed: u16,
+    blocks_swipe: bool,
 }
 
 #[derive(Default)]
 pub struct Tablet {
     pub pen_devices: usize,
     pub(crate) outputs: HashMap<String, Output>,
-    pointers: Vec<(PointerDevice, bool)>,
+    tablet_switches: HashSet<String>,
+    pointers: Vec<Pointer>,
+    last_pointer_id: u32,
     active: HashMap<TabletToolDescriptor, Contact>,
     grab: Option<TabletToolDescriptor>,
     hover: Option<TabletToolDescriptor>,
 }
 
 impl Tablet {
-    pub fn is_mouse(&self, id: &str) -> bool {
+    pub fn scroll_speed(&self, id: &str) -> Option<u16> {
         self.pointers
             .iter()
-            .any(|(device, touchpad)| !touchpad && device.sysname() == id)
+            .find(|p| p.device.sysname() == id)
+            .map(|p| p.scroll_speed)
+    }
+
+    pub fn blocks_three_finger_swipe(&self, id: &str) -> bool {
+        self.pointers
+            .iter()
+            .any(|p| p.device.sysname() == id && p.blocks_swipe)
     }
 
     pub(crate) fn pen_near(&self) -> bool {
         !self.active.is_empty()
+    }
+
+    pub(crate) fn pen_canvas(&self, surface: &WlSurface) -> bool {
+        self.active
+            .values()
+            .any(|c| c.surface.as_ref() == Some(surface))
+            && with_states(surface, |states| {
+                states
+                    .data_map
+                    .get::<XdgToplevelSurfaceData>()
+                    .is_some_and(|data| {
+                        data.lock().unwrap().app_id.as_deref() == Some("dev.winnerboard.Ink")
+                    })
+            })
     }
 
     pub(crate) fn frame_grabbed(&self) -> bool {
@@ -106,7 +161,7 @@ impl Contact {
     }
 }
 
-fn set_three_finger_drag(device: &mut PointerDevice, enabled: bool) -> bool {
+fn set_three_finger_drag(device: &mut PointerDevice, enabled: bool) -> Option<bool> {
     use std::ffi::{c_char, c_int, c_uint, c_void};
 
     #[link(name = "dl")]
@@ -128,47 +183,149 @@ fn set_three_finger_drag(device: &mut PointerDevice, enabled: bool) -> bool {
             c"libinput_device_config_3fg_drag_set_enabled".as_ptr(),
         );
         if count.is_null() || set.is_null() {
-            return false;
+            return None;
         }
         let count = std::mem::transmute::<*mut c_void, Fingers>(count);
         let set = std::mem::transmute::<*mut c_void, SetDrag>(set);
-        count(device.as_raw_mut()) >= 3 && set(device.as_raw_mut(), enabled.into()) == 0
+        (count(device.as_raw_mut()) >= 3).then(|| set(device.as_raw_mut(), enabled.into()) == 0)
     }
 }
 
 impl State {
-    pub(crate) fn apply_input_settings(&mut self) -> bool {
-        let settings = &self.desktop.settings;
-        let mut drag_available = false;
-        for (device, touchpad) in &mut self.tablet.pointers {
-            let (speed, natural) = if *touchpad {
-                if device.config_tap_finger_count() > 0
-                    && let Err(err) = device.config_tap_set_enabled(settings.tap)
-                {
-                    eprintln!("libinput tap: {err:?}");
-                }
-                if device.config_dwt_is_available()
-                    && let Err(err) = device.config_dwt_set_enabled(settings.disable_while_typing)
-                {
-                    eprintln!("libinput disable while typing: {err:?}");
-                }
-                drag_available |= set_three_finger_drag(device, settings.three_finger_drag);
-                (settings.touchpad_speed, settings.natural_scroll)
-            } else {
-                (settings.mouse_speed, settings.mouse_natural_scroll)
-            };
-            if device.config_accel_is_available()
-                && let Err(err) = device.config_accel_set_speed(f64::from(speed) / 100.0)
-            {
-                eprintln!("libinput speed: {err:?}");
+    pub(crate) fn set_pointer(&mut self, id: u32, options: PointerOptions) -> bool {
+        let Some(info) = self.desktop.pointers.iter().find(|p| p.id == id) else {
+            return false;
+        };
+        let supported = info.values;
+        if !options.valid()
+            || options.speed.is_some() && supported.speed.is_none()
+            || options.scroll_speed.is_some() && supported.scroll_speed.is_none()
+            || options.natural_scroll.is_some() && supported.natural_scroll.is_none()
+            || options.tap.is_some() && supported.tap.is_none()
+            || options.disable_while_typing.is_some() && supported.disable_while_typing.is_none()
+            || options.three_finger_drag.is_some() && supported.three_finger_drag.is_none()
+        {
+            return false;
+        }
+        let Some(pointer) = self.tablet.pointers.iter_mut().find(|p| p.id == id) else {
+            return false;
+        };
+        let reset = options == PointerOptions::default();
+        let profile = if let Some(key) = &pointer.key {
+            if reset {
+                self.pointer_profiles.remove(key);
+                return true;
             }
-            if device.config_scroll_has_natural_scroll()
-                && let Err(err) = device.config_scroll_set_natural_scroll_enabled(natural)
-            {
-                eprintln!("libinput natural scrolling: {err:?}");
+            if self.pointer_profiles.len() >= 64 && !self.pointer_profiles.contains_key(key) {
+                return false;
+            }
+            self.pointer_profiles.entry(key.clone()).or_default()
+        } else {
+            &mut pointer.temporary
+        };
+        *profile = if reset {
+            PointerOptions::default()
+        } else {
+            PointerOptions {
+                speed: options.speed.or(profile.speed),
+                scroll_speed: options.scroll_speed.or(profile.scroll_speed),
+                natural_scroll: options.natural_scroll.or(profile.natural_scroll),
+                tap: options.tap.or(profile.tap),
+                disable_while_typing: options
+                    .disable_while_typing
+                    .or(profile.disable_while_typing),
+                three_finger_drag: options.three_finger_drag.or(profile.three_finger_drag),
+            }
+        };
+        true
+    }
+
+    pub(crate) fn apply_input_settings(&mut self) {
+        let settings = &self.desktop.settings;
+        self.desktop.pointers.clear();
+        let mut drag_available = false;
+        for pointer in &mut self.tablet.pointers {
+            let device = &mut pointer.device;
+            let profile = pointer
+                .key
+                .as_ref()
+                .and_then(|key| self.pointer_profiles.get(key))
+                .copied()
+                .unwrap_or(pointer.temporary);
+            let (speed, natural, scroll) = if pointer.touchpad {
+                (
+                    settings.touchpad_speed,
+                    settings.natural_scroll,
+                    settings.scroll_speed,
+                )
+            } else {
+                (
+                    settings.mouse_speed,
+                    settings.mouse_natural_scroll,
+                    settings.mouse_scroll_speed,
+                )
+            };
+            pointer.scroll_speed = profile.scroll_speed.unwrap_or(scroll);
+            let mut values = PointerOptions {
+                scroll_speed: Some(pointer.scroll_speed),
+                ..PointerOptions::default()
+            };
+            if pointer.touchpad {
+                if device.config_tap_finger_count() > 0 {
+                    let tap = profile.tap.unwrap_or(settings.tap);
+                    match device.config_tap_set_enabled(tap) {
+                        Ok(()) => values.tap = Some(tap),
+                        Err(err) => eprintln!("libinput tap: {err:?}"),
+                    }
+                }
+                if device.config_dwt_is_available() {
+                    let dwt = profile
+                        .disable_while_typing
+                        .unwrap_or(settings.disable_while_typing);
+                    match device.config_dwt_set_enabled(dwt) {
+                        Ok(()) => values.disable_while_typing = Some(dwt),
+                        Err(err) => eprintln!("libinput disable while typing: {err:?}"),
+                    }
+                }
+                let drag = profile
+                    .three_finger_drag
+                    .unwrap_or(settings.three_finger_drag);
+                pointer.blocks_swipe = match set_three_finger_drag(device, drag) {
+                    None => false,
+                    Some(false) => true,
+                    Some(true) => {
+                        drag_available = true;
+                        values.three_finger_drag = Some(drag);
+                        drag
+                    }
+                };
+            }
+            if device.config_accel_is_available() {
+                let speed = profile.speed.unwrap_or(speed);
+                match device.config_accel_set_speed(f64::from(speed) / 100.0) {
+                    Ok(()) => values.speed = Some(speed),
+                    Err(err) => eprintln!("libinput speed: {err:?}"),
+                }
+            }
+            if device.config_scroll_has_natural_scroll() {
+                let natural = profile.natural_scroll.unwrap_or(natural);
+                match device.config_scroll_set_natural_scroll_enabled(natural) {
+                    Ok(()) => values.natural_scroll = Some(natural),
+                    Err(err) => eprintln!("libinput natural scrolling: {err:?}"),
+                }
+            }
+            if pointer.id != 0 && self.desktop.pointers.len() < 16 {
+                self.desktop.pointers.push(PointerInfo {
+                    id: pointer.id,
+                    touchpad: pointer.touchpad,
+                    customized: profile != PointerOptions::default(),
+                    persistent: pointer.key.is_some(),
+                    values,
+                });
             }
         }
-        drag_available
+        self.desktop.can_drag_three = drag_available;
+        self.wm.changed = true;
     }
 
     fn clear_missing_pen(&mut self) {
@@ -197,6 +354,30 @@ impl State {
 
     fn device_event(&mut self, event: InputEvent<LibinputInputBackend>) {
         match &event {
+            InputEvent::SwitchToggle { event }
+                if SwitchToggleEvent::switch(event) == Some(Switch::TabletMode) =>
+            {
+                let device = event.device();
+                if SwitchToggleEvent::state(event) == SwitchState::On {
+                    self.tablet
+                        .tablet_switches
+                        .insert(device.sysname().to_owned());
+                } else {
+                    self.tablet.tablet_switches.remove(device.sysname());
+                }
+            }
+            InputEvent::DeviceRemoved { device } => {
+                self.tablet.tablet_switches.remove(device.sysname());
+            }
+            _ => {}
+        }
+        let tablet_mode = !self.tablet.tablet_switches.is_empty();
+        if self.desktop.tablet_mode != tablet_mode {
+            self.desktop.tablet_mode = tablet_mode;
+            self.wm.changed = true;
+            self.redraw = true;
+        }
+        match &event {
             InputEvent::DeviceAdded { device }
                 if Device::has_capability(device, DeviceCapability::TabletTool) =>
             {
@@ -220,25 +401,58 @@ impl State {
             | InputEvent::TabletToolTip { .. }
             | InputEvent::TabletToolButton { .. } => {
                 self.idle_activity();
-                self.metrics.input(std::time::Instant::now());
+                self.metrics.pen_input();
             }
             InputEvent::DeviceAdded { device }
                 if Device::has_capability(device, DeviceCapability::Pointer) =>
             {
                 // attach creates this device through libinput's own udev context.
-                let touchpad = unsafe { device.udev_device() }
+                let udev = unsafe { device.udev_device() };
+                let touchpad = udev
+                    .as_ref()
                     .and_then(|dev| {
                         dev.property_value("ID_INPUT_TOUCHPAD")
                             .map(|value| value == "1")
                     })
                     .unwrap_or_else(|| device.config_tap_finger_count() > 0);
-                self.tablet.pointers.push((device.clone(), touchpad));
+                let key = udev
+                    .as_ref()
+                    .and_then(|dev| dev.property_value("ID_PATH"))
+                    .and_then(|path| path.to_str())
+                    .filter(|path| !path.trim().is_empty() && !path.chars().any(char::is_control))
+                    .map(|path| {
+                        format!(
+                            "{}:{:04x}:{:04x}:{path}",
+                            if touchpad { "touchpad" } else { "mouse" },
+                            device.id_vendor(),
+                            device.id_product()
+                        )
+                    })
+                    .filter(|key| key.len() <= 256);
+                // Keep routing input after ID exhaustion without reusing a Shell handle.
+                let id = self.tablet.last_pointer_id.checked_add(1).unwrap_or(0);
+                self.tablet.last_pointer_id = self.tablet.last_pointer_id.max(id);
+                self.tablet.pointers.push(Pointer {
+                    device: device.clone(),
+                    id,
+                    touchpad,
+                    key,
+                    temporary: PointerOptions::default(),
+                    scroll_speed: 100,
+                    blocks_swipe: false,
+                });
                 self.apply_input_settings();
             }
             InputEvent::DeviceRemoved { device } => {
-                self.tablet
+                if let Some(index) = self
+                    .tablet
                     .pointers
-                    .retain(|(pointer, _)| pointer != device);
+                    .iter()
+                    .position(|p| &p.device == device)
+                {
+                    self.tablet.pointers.remove(index);
+                    self.apply_input_settings();
+                }
             }
             _ => {}
         }
@@ -605,6 +819,9 @@ impl State {
         }
         if event.wheel_has_changed() {
             tool.wheel(event.wheel_delta(), event.wheel_delta_discrete());
+        }
+        if contact.tip_down {
+            self.metrics.pen.forward(&surface);
         }
         tool.motion(
             location,

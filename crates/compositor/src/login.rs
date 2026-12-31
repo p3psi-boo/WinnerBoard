@@ -2,11 +2,33 @@ use std::{collections::HashSet, os::unix::net::UnixDatagram, path::PathBuf};
 
 use smithay::{
     backend::input::*,
+    output::Output,
     utils::{Physical, Point, Rectangle, Transform},
 };
-use winnerboard_core::RemoteInput;
+use winnerboard_core::{DisplayId, RemoteInput};
 
 use crate::State;
+
+pub(crate) fn screen(state: &State, x: u32, y: u32) -> Option<(&Output, Point<f64, Physical>)> {
+    let point = Point::from((f64::from(x), f64::from(y)));
+    let count = state.extra.login_monitors;
+    let outputs = std::iter::once(&state.output)
+        .chain((2..=count).filter_map(|id| state.extra.output(DisplayId(id))));
+    for output in outputs {
+        let local = if count > 1 {
+            point - output.current_location().to_f64().to_physical(1.0)
+        } else {
+            point
+        };
+        let size = output
+            .current_transform()
+            .transform_size(output.current_mode()?.size);
+        if Rectangle::from_size(size.to_f64()).contains(local) {
+            return Some((output, local));
+        }
+    }
+    None
+}
 
 pub(crate) struct Input {
     pub(crate) socket: UnixDatagram,
@@ -15,6 +37,7 @@ pub(crate) struct Input {
     buttons: HashSet<u32>,
     positioned: bool,
     touches: HashSet<u32>,
+    ignored: HashSet<u32>,
     pending_frame: bool,
 }
 
@@ -32,16 +55,32 @@ impl Input {
             buttons: HashSet::new(),
             positioned: false,
             touches: HashSet::new(),
+            ignored: HashSet::new(),
             pending_frame: false,
         }
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self, resizing: bool) {
         self.keys.clear();
         self.buttons.clear();
         self.positioned = false;
-        self.touches.clear();
+        if resizing {
+            self.ignored.extend(self.touches.drain());
+        } else {
+            self.touches.clear();
+            self.ignored.clear();
+        }
         self.pending_frame = false;
+    }
+
+    pub(crate) fn ignore_contact(&mut self, event: RemoteInput) {
+        match event {
+            RemoteInput::Touch { id, down, .. } => {
+                transition(&mut self.ignored, id, down);
+            }
+            RemoteInput::TouchCancel => self.ignored.clear(),
+            _ => {}
+        }
     }
 
     pub(crate) fn dispatch(&mut self, state: &mut State, event: RemoteInput, time: u32) {
@@ -49,15 +88,14 @@ impl Input {
             return;
         }
 
-        let position = |x: u32, y: u32| {
-            let transform = state.output.current_transform();
+        let mut mapped = None;
+        let mut position = |x, y| {
+            let (output, point) = screen(state, x, y)?;
+            mapped = (output != &state.output).then(|| output.clone());
+            let transform = output.current_transform();
             let size = transform
-                .transform_size(state.output.current_mode()?.size)
+                .transform_size(output.current_mode()?.size)
                 .to_f64();
-            let point = (f64::from(x), f64::from(y)).into();
-            if !Rectangle::from_size(size).contains(point) {
-                return None;
-            }
             // Reflections are self-inverse, including the two diagonal flips.
             let inverse = match transform {
                 Transform::_90 | Transform::_270 => transform.invert(),
@@ -114,7 +152,24 @@ impl Input {
                 InputEvent::PointerAxis { event: event_data }
             }
             RemoteInput::Touch { id, x, y, down } if self.device.touch && id <= i32::MAX as u32 => {
-                let Some(point) = position(x, y) else { return };
+                if self.ignored.contains(&id) {
+                    if !down {
+                        self.ignored.remove(&id);
+                    }
+                    return;
+                }
+                let Some(point) = position(x, y) else {
+                    if self.touches.contains(&id) {
+                        self.ignored.extend(&self.touches);
+                        self.cancel_touches(state, event_data);
+                    }
+                    if down {
+                        self.ignored.insert(id);
+                    } else {
+                        self.ignored.remove(&id);
+                    }
+                    return;
+                };
                 event_data.code = id;
                 event_data.position = point;
                 let input = if !down {
@@ -136,23 +191,25 @@ impl Input {
                 InputEvent::TouchFrame { event: event_data }
             }
             RemoteInput::TouchCancel if self.device.touch => {
-                self.pending_frame = false;
-                for id in self.touches.drain() {
-                    state.input_event::<LoginDevice>(
-                        InputEvent::TouchCancel {
-                            event: Packet {
-                                code: id,
-                                ..event_data
-                            },
-                        },
-                        None,
-                    );
-                }
+                self.ignored.clear();
+                self.cancel_touches(state, event_data);
                 return;
             }
             _ => return,
         };
-        state.input_event::<LoginDevice>(input, None);
+        state.input_event::<LoginDevice>(input, mapped.as_ref());
+    }
+
+    fn cancel_touches(&mut self, state: &mut State, event: Packet) {
+        self.pending_frame = false;
+        for code in self.touches.drain() {
+            state.input_event::<LoginDevice>(
+                InputEvent::TouchCancel {
+                    event: Packet { code, ..event },
+                },
+                None,
+            );
+        }
     }
 }
 

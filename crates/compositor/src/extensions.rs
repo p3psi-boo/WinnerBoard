@@ -110,7 +110,11 @@ impl State {
 
     pub(crate) fn presentation_submitted(&mut self, output: &Output, states: &RenderElementStates) {
         if output == &self.output {
-            self.metrics.submitted(Instant::now());
+            self.metrics.sample_clients(states);
+            self.metrics.submitted(
+                Instant::now(),
+                self.wm.slide.is_animating() || crate::animation::moving(output),
+            );
         }
         let ext = &mut self.extensions;
         let submitted = ext.submitted.entry(output.clone()).or_default();
@@ -135,25 +139,32 @@ impl State {
         sequence: u64,
         hardware: bool,
     ) {
-        if output == &self.output {
-            self.metrics.shown(Instant::now(), hardware);
-        }
         let flags = if hardware {
             Kind::Vsync | Kind::HwClock | Kind::HwCompletion
         } else {
             Kind::empty()
         };
-        let refresh = output
-            .current_mode()
-            .filter(|mode| {
-                (hardware
-                    || output != &self.output
-                    || self.wm.kind == winnerboard_core::DisplayKind::Virtual)
-                    && mode.refresh > 0
-            })
-            .map_or(Refresh::Unknown, |mode| {
-                Refresh::fixed(Duration::from_secs_f64(1000.0 / f64::from(mode.refresh)))
-            });
+        let primary = output == &self.output;
+        let refresh = if hardware {
+            Refresh::fixed(crate::outputs::frame_interval(output, i32::MAX))
+        } else if !primary || self.wm.kind == winnerboard_core::DisplayKind::Virtual {
+            Refresh::fixed(crate::outputs::frame_interval(
+                output,
+                self.refresh_limit(primary),
+            ))
+        } else {
+            Refresh::Unknown
+        };
+        if primary {
+            self.metrics.shown(
+                Instant::now(),
+                hardware,
+                match refresh {
+                    Refresh::Fixed(period) if hardware => Some((time, sequence, period)),
+                    _ => None,
+                },
+            );
+        }
         for mut feedback in self
             .extensions
             .submitted
@@ -207,6 +218,13 @@ impl State {
     }
 
     pub(crate) fn discard_output(&mut self, output: &Output) {
+        if output == &self.output {
+            self.metrics.discard();
+        }
+        self.discard_feedback(output);
+    }
+
+    pub(crate) fn discard_feedback(&mut self, output: &Output) {
         let ext = &mut self.extensions;
         ext.submitted.remove(output);
         ext.pending
@@ -215,11 +233,15 @@ impl State {
 
     #[cfg(feature = "tty")]
     pub(crate) fn discard_flip(&mut self, output: &Output) {
+        if output == &self.output {
+            self.metrics.discard();
+        }
         self.extensions.submitted.remove(output);
     }
 
     #[cfg(feature = "tty")]
     pub(crate) fn discard_presentation(&mut self) {
+        self.metrics.discard();
         self.extensions.submitted.clear();
         self.extensions.pending.clear();
     }

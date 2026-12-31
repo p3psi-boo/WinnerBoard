@@ -163,7 +163,7 @@ impl Gpu {
                                 state.resize_physical(mode);
                                 None
                             } else {
-                                let Some(id) = state.attach_physical(mode) else {
+                                let Some(id) = state.attach_physical(mode, info.to_string()) else {
                                     continue 'outputs;
                                 };
                                 Some((
@@ -328,7 +328,15 @@ impl Tty {
                                 {
                                     state.consent_ready = true;
                                 }
-                                state.redraw |= std::mem::take(&mut output.deferred);
+                                if std::mem::take(&mut output.deferred) {
+                                    if let Some((id, _)) = &output.extra {
+                                        if let Some(desk) = state.extra.desk(*id) {
+                                            state.extra.request_desk_frame(desk);
+                                        }
+                                    } else {
+                                        state.primary_pending = true;
+                                    }
+                                }
                                 let screen = match &output.extra {
                                     Some((id, _)) => state.extra.output(*id),
                                     None => Some(&state.output),
@@ -419,7 +427,12 @@ impl Tty {
         Ok((Self { renderer, gpu }, mode))
     }
 
-    pub fn draw(&mut self, state: &mut State, damage: &mut OutputDamageTracker) -> Result<()> {
+    pub fn draw(
+        &mut self,
+        state: &mut State,
+        damage: &mut OutputDamageTracker,
+        primary_due: bool,
+    ) -> Result<()> {
         let gpu = &mut *self.gpu.borrow_mut();
         if gpu.paused {
             crate::display::clear_scene::<GlesRenderer>(&state.output);
@@ -447,6 +460,13 @@ impl Tty {
             state.power.wake();
         }
         for output in &mut gpu.outputs {
+            if !output
+                .extra
+                .as_ref()
+                .map_or(primary_due, |(id, _)| state.extra.scheduled(*id))
+            {
+                continue;
+            }
             if output.pending {
                 output.deferred = true;
                 continue;
@@ -502,7 +522,14 @@ impl Tty {
                     tracker,
                 )?
             } else {
-                crate::display::render(state, &mut self.renderer, &mut framebuffer, age, damage)?
+                crate::display::render(
+                    state,
+                    &mut self.renderer,
+                    &mut framebuffer,
+                    age,
+                    damage,
+                    None,
+                )?
             };
             let damaged = result.damage.is_some();
             let screen = screen.clone();
@@ -561,7 +588,7 @@ impl Tty {
                 output.pending = true;
                 state.presentation_submitted(&screen, &result.states);
             } else {
-                state.discard_output(&screen);
+                state.discard_feedback(&screen);
             }
             if !primary && !state.lock.active() {
                 state

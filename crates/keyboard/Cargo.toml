@@ -7,7 +7,7 @@ publish.workspace = true
 
 [dependencies]
 pangocairo.workspace = true
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "event"] }
 smithay-client-toolkit = "0.19.2"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }

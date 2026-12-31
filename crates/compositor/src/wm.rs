@@ -15,7 +15,8 @@ use smithay::{
 };
 use winnerboard_core::{
     self as model, DisplayId, DisplayKind, Layout, Page, Scope, SeatId, Session, SessionId,
-    WindowId, Workspace, WorkspaceId, components::Entry,
+    WindowId, Workspace, WorkspaceId,
+    components::{Entry, LayoutSlot},
 };
 
 use crate::{State, animation::Slide, protocol::decoration_height};
@@ -80,6 +81,14 @@ pub(crate) struct DragStart {
 }
 
 impl Placement {
+    pub(crate) fn layout_slot(&self) -> Option<LayoutSlot> {
+        let mode = self.mode.get();
+        self.slot_fit
+            .get()
+            .filter(|_| self.use_slot.get() && !mode.fullscreen && !mode.maximized)
+            .map(|(slot, _)| slot)
+    }
+
     pub(crate) fn drag_start(&self) -> DragStart {
         DragStart {
             mode: self.mode.get(),
@@ -94,6 +103,8 @@ pub struct Placement {
     pub(crate) entry: Cell<Option<crate::animation::Entry>>,
     pub(crate) visible: Cell<Option<Rectangle<i32, Logical>>>,
     pub(crate) direct: Cell<bool>,
+    use_slot: Cell<bool>,
+    slot_fit: Cell<Option<(LayoutSlot, bool)>>,
     mode: Cell<Mode>,
     pub id: WindowId,
     // Store the frame corner so decoration changes preserve the outer position.
@@ -123,15 +134,38 @@ struct RemovedDesk {
     windows: Vec<(Placement, bool)>,
 }
 
-#[derive(Clone, PartialEq)]
 struct TileRule {
     widths: std::ops::RangeInclusive<i32>,
     columns: u8,
     gap: u8,
+    slots: Vec<LayoutSlot>,
+}
+
+fn slot_rect(slot: LayoutSlot, area: Size<i32, Logical>) -> Rectangle<i32, Logical> {
+    let [x, y, w, h] = slot.rect;
+    let edge = |length: i32, pos: u16| (i64::from(length) * i64::from(pos) / 10_000) as i32;
+    let left = edge(area.w, x);
+    let top = edge(area.h, y);
+    Rectangle::new(
+        (left, top).into(),
+        (edge(area.w, x + w) - left, edge(area.h, y + h) - top).into(),
+    )
+}
+
+fn slot_fits(surface: &ToplevelSurface, rect: Rectangle<i32, Logical>) -> bool {
+    let size = rect.size;
+    size.w >= 44
+        && size.h > crate::frame::HEIGHT
+        && fits(
+            surface,
+            (size.w, size.h - decoration_height(surface)).into(),
+        )
 }
 
 struct Desk {
     first_column: usize,
+    restore_column: Option<usize>,
+    pending_ids: Vec<u32>,
     layout: Layout,
     space: Space<Window>,
     minimized: Vec<Window>,
@@ -145,6 +179,8 @@ impl Desk {
     fn new(layout: Layout) -> Self {
         Self {
             first_column: 0,
+            restore_column: None,
+            pending_ids: Vec::new(),
             layout,
             space: Space::default(),
             minimized: Vec::new(),
@@ -236,6 +272,29 @@ impl WindowManager {
         self.desks = desks;
         self.undo = None;
         self.changed = true;
+    }
+
+    pub(crate) fn restore_columns(&mut self, offsets: Vec<(WorkspaceId, u16)>) {
+        for (id, offset) in offsets {
+            if let Some(index) = self.desk_index(id)
+                && self.states[index].is_strip()
+            {
+                self.states[index].restore_column = Some(usize::from(offset));
+                self.layout(index);
+            }
+        }
+    }
+
+    pub(crate) fn saved_columns(&self) -> Vec<(WorkspaceId, u16)> {
+        self.desks
+            .iter()
+            .zip(&self.states)
+            .filter(|(_, desk)| desk.is_strip())
+            .map(|((id, _), desk)| {
+                let first = desk.restore_column.unwrap_or(desk.first_column);
+                (*id, u16::try_from(first).unwrap_or(u16::MAX))
+            })
+            .collect()
     }
 
     fn desk_index(&self, id: WorkspaceId) -> Option<usize> {
@@ -386,6 +445,21 @@ impl WindowManager {
         Some((vertical, (length / 2).max(1), desk.first_column, max))
     }
 
+    fn tile_rule(&self, index: usize) -> Option<&TileRule> {
+        let width = self.viewport_at(index).w;
+        self.tile_rules
+            .iter()
+            .find(|rule| rule.widths.contains(&width))
+    }
+
+    fn slots(&self, index: usize, count: usize) -> Option<&[LayoutSlot]> {
+        if self.states[index].layout != Layout::Tiled || self.compact(index) {
+            return None;
+        }
+        let slots = &self.tile_rule(index)?.slots;
+        (slots.len() == count && count != 0).then_some(slots)
+    }
+
     fn tile(
         &self,
         index: usize,
@@ -409,15 +483,10 @@ impl WindowManager {
             Layout::Split if column == 0 => (0, w / 2),
             Layout::Split => (w / 2, w - w / 2),
             Layout::Tiled => {
-                let width = self.viewport_at(index).w;
-                let (columns, gap) = self
-                    .tile_rules
-                    .iter()
-                    .find(|rule| rule.widths.contains(&width))
-                    .map_or_else(
-                        || ((count - 1).isqrt() + 1, 0),
-                        |rule| (usize::from(rule.columns), i32::from(rule.gap)),
-                    );
+                let (columns, gap) = self.tile_rule(index).map_or_else(
+                    || ((count - 1).isqrt() + 1, 0),
+                    |rule| (usize::from(rule.columns), i32::from(rule.gap)),
+                );
                 let min_height = crate::frame::HEIGHT + 1;
                 let max_rows = (h / min_height).max(1) as usize;
                 let columns = columns
@@ -468,7 +537,26 @@ impl WindowManager {
         });
         let count = self.states[index].space.elements().len();
         let mode = self.allowed_mode(index, surface, mode);
-        let tile = self.tile(index, count, count + 1, mode);
+        let tile = self
+            .slots(index, count + 1)
+            .filter(|_| !mode.fullscreen && !mode.maximized)
+            .and_then(|slots| {
+                let area = self.work_area_at(index);
+                let target = slot_rect(slots[count], area);
+                let mut ids = [0; 16];
+                for (id, window) in ids.iter_mut().zip(self.states[index].space.elements()) {
+                    *id = window.user_data().get::<Placement>().unwrap().id.0;
+                }
+                ids[..count].sort_unstable();
+                (slot_fits(surface, target)
+                    && self.states[index].space.elements().all(|window| {
+                        let id = window.user_data().get::<Placement>().unwrap().id.0;
+                        let column = ids[..count].binary_search(&id).unwrap();
+                        slot_fits(window.toplevel().unwrap(), slot_rect(slots[column], area))
+                    }))
+                .then_some(target)
+            })
+            .or_else(|| self.tile(index, count, count + 1, mode));
         let floating = size.map(|[w, h]| {
             self.floating_size(
                 index,
@@ -655,6 +743,13 @@ impl WindowManager {
             .elements()
             .next_back()
             .is_some_and(|w| self.is_fullscreen(w))
+    }
+
+    pub(crate) fn needs_raise(&self, window: &Window) -> bool {
+        // An explicit focus also releases a restored strip's scroll anchor.
+        !self.states.iter().any(|desk| {
+            desk.restore_column.is_none() && desk.space.elements().next_back() == Some(window)
+        })
     }
 
     fn mapped_index(&self, window: &Window) -> Option<usize> {
@@ -891,6 +986,13 @@ impl WindowManager {
             }
             return;
         }
+        if let Some((slot, previous)) = placement.slot_fit.get()
+            && slot_fits(surface, slot_rect(slot, self.work_area_at(index))) != previous
+        {
+            self.layout(index);
+            self.changed = true;
+            return;
+        }
         if self.tile(index, 0, 1, mode).is_some() || tiled(surface) {
             return;
         }
@@ -989,18 +1091,37 @@ impl WindowManager {
     fn layout(&mut self, index: usize) {
         let windows: Vec<_> = self.states[index].space.elements().cloned().collect();
         let ids = self.ordered_ids(index);
-        if self.states[index].is_strip()
-            && let Some(top) = windows.last()
-        {
-            let column = ids
-                .binary_search(&top.user_data().get::<Placement>().unwrap().id.0)
-                .unwrap();
-            self.states[index].first_column = self.states[index].first_column.clamp(
-                column.saturating_sub(1),
-                column.min(ids.len().saturating_sub(2)),
-            );
+        let desk = &mut self.states[index];
+        if desk.is_strip() {
+            let max = ids.len().saturating_sub(2);
+            if let Some(first) = desk.restore_column {
+                desk.first_column = first.min(max);
+            } else if let Some(top) = windows.last() {
+                let column = ids
+                    .binary_search(&top.user_data().get::<Placement>().unwrap().id.0)
+                    .unwrap();
+                desk.first_column = desk
+                    .first_column
+                    .clamp(column.saturating_sub(1), column.min(max));
+            } else {
+                desk.first_column = 0;
+            }
+        }
+        let slots = self.slots(index, ids.len());
+        let mut use_slots = slots.is_some();
+        let area = self.work_area_at(index);
+        for window in &windows {
+            let placement = window.user_data().get::<Placement>().unwrap();
+            placement.slot_fit.set(slots.map(|slots| {
+                let slot = slots[ids.binary_search(&placement.id.0).unwrap()];
+                let valid = slot_fits(window.toplevel().unwrap(), slot_rect(slot, area));
+                use_slots &= valid;
+                (slot, valid)
+            }));
         }
         for window in windows {
+            let placement = window.user_data().get::<Placement>().unwrap();
+            placement.use_slot.set(use_slots);
             self.layout_window(index, window, &ids, false);
         }
     }
@@ -1010,12 +1131,17 @@ impl WindowManager {
         let column = ids.binary_search(&placement.id.0);
         let mode = self.allowed_mode(index, window.toplevel().unwrap(), placement.mode.get());
         placement.mode.set(mode);
-        let tile = self.tile(
-            index,
-            column.unwrap_or_else(|i| i),
-            ids.len() + usize::from(column.is_err()),
-            mode,
-        );
+        let tile = placement
+            .layout_slot()
+            .map(|slot| slot_rect(slot, self.work_area_at(index)))
+            .or_else(|| {
+                self.tile(
+                    index,
+                    column.unwrap_or_else(|i| i),
+                    ids.len() + usize::from(column.is_err()),
+                    mode,
+                )
+            });
         let surface = window.toplevel().unwrap();
         let area = self.client_area(index, surface);
         let actual = window.geometry().size;
@@ -1116,7 +1242,7 @@ impl WindowManager {
         self.find_surface(surface).map(|(_, window)| window)
     }
 
-    fn find_surface(&self, surface: &WlSurface) -> Option<(usize, Window)> {
+    pub(crate) fn find_surface(&self, surface: &WlSurface) -> Option<(usize, Window)> {
         (0..self.states.len()).find_map(|index| {
             self.windows(index)
                 .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
@@ -1126,22 +1252,33 @@ impl WindowManager {
 }
 
 impl State {
-    fn tile_rules(&self) -> impl Iterator<Item = TileRule> {
-        self.supported_components()
-            .filter_map(|component| match component.entry {
-                Entry::Layout { columns, gap } => Some(TileRule {
-                    widths: component.widths(),
+    pub(crate) fn apply_policy(&mut self, compact: Option<bool>, hub_width: i32) {
+        let rules = || {
+            self.supported_components()
+                .filter_map(|component| match &component.entry {
+                    Entry::Layout {
+                        columns,
+                        gap,
+                        slots,
+                    } => Some((component.widths(), *columns, *gap, slots)),
+                    _ => None,
+                })
+        };
+        let grid_changed = self
+            .wm
+            .tile_rules
+            .iter()
+            .map(|rule| (rule.widths.clone(), rule.columns, rule.gap, &rule.slots))
+            .ne(rules());
+        if grid_changed {
+            self.wm.tile_rules = rules()
+                .map(|(widths, columns, gap, slots)| TileRule {
+                    widths,
                     columns,
                     gap,
-                }),
-                _ => None,
-            })
-    }
-
-    pub(crate) fn apply_policy(&mut self, compact: Option<bool>, hub_width: i32) {
-        let grid_changed = self.wm.tile_rules.iter().cloned().ne(self.tile_rules());
-        if grid_changed {
-            self.wm.tile_rules = self.tile_rules().collect();
+                    slots: slots.clone(),
+                })
+                .collect();
         }
         let primary_changed = self.wm.compact_override != compact || self.wm.hub_width != hub_width;
         self.wm.hub_width = hub_width;
@@ -1221,17 +1358,43 @@ impl State {
     pub fn saved_windows(&self) -> Vec<SavedWindow> {
         (0..self.wm.desks.len())
             .flat_map(|index| {
-                self.wm.windows(index).filter_map(move |window| {
-                    Some(
-                        self.wm
-                            .saved_window(index, window, self.window_app(window.toplevel()?)?),
-                    )
-                })
+                let desk = &self.wm.states[index];
+                let mut windows: Vec<_> = self
+                    .wm
+                    .windows(index)
+                    .filter_map(|window| {
+                        Some((
+                            window.user_data().get::<Placement>().unwrap().id.0,
+                            self.wm.saved_window(
+                                index,
+                                window,
+                                self.window_app(window.toplevel()?)?,
+                            ),
+                        ))
+                    })
+                    .collect();
+                if desk.is_strip() {
+                    windows.extend(
+                        desk.pending_ids.iter().copied().zip(
+                            self.restore_windows
+                                .iter()
+                                .filter(|saved| saved.workspace == self.wm.desks[index].0)
+                                .cloned(),
+                        ),
+                    );
+                    windows.sort_unstable_by_key(|(id, _)| *id);
+                }
+                windows.into_iter().map(|(_, saved)| saved)
             })
             .chain(
                 self.restore_windows
                     .iter()
-                    .filter(|window| self.wm.desk_index(window.workspace).is_some())
+                    .filter(|window| {
+                        self.wm.desk_index(window.workspace).is_some_and(|index| {
+                            let desk = &self.wm.states[index];
+                            !desk.is_strip() || desk.pending_ids.is_empty()
+                        })
+                    })
                     .cloned(),
             )
             .take(48)
@@ -1547,7 +1710,7 @@ impl State {
     }
 
     fn is_local_desk(&self, index: usize) -> bool {
-        index == self.wm.active || self.extra.physical_desk(self.wm.desks[index].0)
+        index == self.wm.active || self.extra.local_desk(self.wm.desks[index].0)
     }
 
     pub fn scroll_strip(&mut self, first: usize) -> bool {
@@ -1574,7 +1737,7 @@ impl State {
 
     pub fn focus_window(&mut self, id: WindowId) {
         if let Some((index, window)) = self.wm.locate(id) {
-            let physical = self.extra.physical_desk(self.wm.desks[index].0);
+            let physical = self.extra.local_desk(self.wm.desks[index].0);
             let preview = self
                 .transitions
                 .overview(id)
@@ -1864,6 +2027,7 @@ impl State {
         }
         self.cancel_touches();
         self.wm.undo = Some(Undo::Layout(workspace, self.wm.states[index].layout));
+        self.wm.states[index].restore_column = None;
         self.wm.states[index].layout = layout;
         self.wm.layout(index);
         self.wm.changed = true;
@@ -1935,7 +2099,23 @@ impl State {
         self.wm.space_mut().map_output(&self.output, (0, 0));
         self.save_settings();
         self.wm.slide = slide;
-        let top = self.wm.space().elements().next_back().cloned();
+        let desk = &self.wm.states[index];
+        let top = if desk.restore_column.is_some() && !self.wm.compact(index) {
+            let ids = self.wm.ordered_ids(index);
+            desk.space
+                .elements()
+                .rev()
+                .find(|window| {
+                    let id = window.user_data().get::<Placement>().unwrap().id.0;
+                    ids.iter()
+                        .skip(desk.first_column)
+                        .take(2)
+                        .any(|&visible| visible == id)
+                })
+                .cloned()
+        } else {
+            desk.space.elements().next_back().cloned()
+        };
         self.focus(top);
     }
 
@@ -1951,18 +2131,39 @@ impl State {
         self.wm.configure(surface);
     }
 
+    fn take_strip_id(&mut self, pos: usize) -> Option<u32> {
+        let workspace = self.restore_windows[pos].workspace;
+        let index = self.wm.desk_index(workspace)?;
+        let desk = &mut self.wm.states[index];
+        let on_desk = |saved: &&SavedWindow| saved.workspace == workspace;
+        if desk.pending_ids.is_empty() {
+            if !desk.is_strip() {
+                return None;
+            }
+            // Reserve IDs in launch order, not client commit order.
+            let start = self.wm.next_window;
+            self.wm.next_window += self.restore_windows.iter().filter(on_desk).count() as u32;
+            desk.pending_ids.extend(start..self.wm.next_window);
+        }
+        let rank = self.restore_windows[..pos].iter().filter(on_desk).count();
+        let id = desk.pending_ids.remove(rank);
+        desk.is_strip().then_some(id)
+    }
+
     pub fn map(&mut self, surface: ToplevelSurface) {
         let (mut mode, named) = with_states(surface.wl_surface(), |states| {
             let initial = states.data_map.get_or_insert(InitialMode::default);
             (initial.mode.take(), initial.saved.take())
         });
         let app = self.window_app(&surface);
-        let saved = app.as_ref().and_then(|app| {
+        let pos = app.as_ref().and_then(|app| {
             self.restore_windows
                 .iter()
                 .position(|saved| &saved.app == app)
-                .map(|pos| self.restore_windows.remove(pos))
         });
+        let restored_id = pos.and_then(|pos| self.take_strip_id(pos));
+        let saved = pos.map(|pos| self.restore_windows.remove(pos));
+        let restored_id = restored_id.filter(|_| named.is_none());
         let saved = named.or(saved);
         if saved.is_none() {
             self.show_page(Page::Desktop);
@@ -1995,7 +2196,13 @@ impl State {
             })),
             visible: Cell::new(None),
             direct: Cell::new(false),
-            id: WindowId(self.wm.next_window),
+            use_slot: Cell::new(false),
+            slot_fit: Cell::new(None),
+            id: WindowId(restored_id.unwrap_or_else(|| {
+                let id = self.wm.next_window;
+                self.wm.next_window += 1;
+                id
+            })),
             mode: Cell::new(mode),
             floating_origin: Cell::new(origin),
             floating_size: Cell::new(size),
@@ -2003,7 +2210,6 @@ impl State {
             resize: Cell::new(None),
             origin: Cell::new(origin),
         });
-        self.wm.next_window += 1;
         if let Some(saved) = saved {
             let desk = &mut self.wm.states[index];
             if saved.minimized {
@@ -2101,6 +2307,7 @@ impl State {
             self.clear_window_frame(&previous);
         }
         if let Some(window) = &window {
+            self.wm.states[index].restore_column = None;
             self.wm.states[index].space.raise_element(window, true);
             if self.wm.states[index].is_strip() {
                 self.wm.layout(index);

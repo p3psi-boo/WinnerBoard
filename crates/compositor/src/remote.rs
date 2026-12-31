@@ -67,7 +67,8 @@ pub struct Remote {
     display: DisplayId,
     login: Option<crate::login::Input>,
     can_resize: bool,
-    pending_resize: Option<(Instant, Size<i32, Physical>)>,
+    pending_resize: Option<(Instant, Vec<Size<i32, Physical>>)>,
+    pub(crate) changing_monitors: bool,
     seats: SeatState<State>,
     seat: Seat<State>,
     pub(crate) connection: Option<u32>,
@@ -160,6 +161,7 @@ impl Remote {
             },
             can_resize,
             pending_resize: None,
+            changing_monitors: false,
             seats,
             seat,
             connection: None,
@@ -189,7 +191,7 @@ impl Remote {
     }
 
     pub fn resize_deadline(&self) -> Option<Instant> {
-        self.pending_resize.map(|(deadline, _)| deadline)
+        self.pending_resize.as_ref().map(|(deadline, _)| *deadline)
     }
     pub fn model(&self) -> winnerboard_core::Seat {
         winnerboard_core::Seat {
@@ -286,8 +288,52 @@ impl Remote {
 
     fn dispatch(&mut self, state: &mut State, event: RemoteInput) {
         let time = self.start.elapsed().as_millis() as u32;
+        if self.changing_monitors {
+            // RDPEI motion also carries an in-contact bit. Do not reinterpret a
+            // held contact as a new press when the desktop starts accepting input.
+            match event {
+                RemoteInput::LayoutReady if self.pending_resize.is_none() => {
+                    self.changing_monitors = false;
+                }
+                RemoteInput::Pen {
+                    id, down, barrel, ..
+                } if self.pen_id.is_none_or(|active| active == id) => {
+                    self.pen_blocked = down || barrel;
+                    self.pen_id = self.pen_blocked.then_some(id);
+                }
+                RemoteInput::PenOut(id) if self.pen_id == Some(id) => {
+                    self.pen_id = None;
+                    self.pen_blocked = false;
+                }
+                _ => {
+                    if let Some(input) = &mut self.login {
+                        input.ignore_contact(event);
+                    }
+                }
+            }
+            return;
+        }
+        if let RemoteInput::MonitorLayout(sizes) = event {
+            if self.can_resize
+                && self.login.is_some()
+                && state.consent.is_none()
+                && state.extra.login_monitors as usize == sizes.len()
+                && winnerboard_core::rdp_desktop_size(&sizes).is_some()
+            {
+                state.release_login_input(self, true);
+                self.pending_resize = Some((
+                    Instant::now(),
+                    sizes
+                        .into_iter()
+                        .map(|[w, h]| (i32::from(w), i32::from(h)).into())
+                        .collect(),
+                ));
+            }
+            return;
+        }
         if let RemoteInput::Resize { width, height } = event {
             if self.can_resize
+                && state.extra.login_monitors == 0
                 && state.consent.is_none()
                 && (200..=4096).contains(&width)
                 && (200..=4096).contains(&height)
@@ -297,7 +343,7 @@ impl Remote {
                 let deadline = self
                     .resize_deadline()
                     .unwrap_or_else(|| Instant::now() + Duration::from_millis(80));
-                self.pending_resize = Some((deadline, (width as i32, height as i32).into()));
+                self.pending_resize = Some((deadline, vec![(width as i32, height as i32).into()]));
             }
             return;
         }
@@ -530,9 +576,11 @@ impl Remote {
                     return;
                 }
                 let target = if state.desktop.rdp_session {
-                    let location = Point::<f64, Physical>::from((f64::from(x), f64::from(y)))
-                        .to_logical(state.output.current_scale().fractional_scale());
-                    state.hit(location).map(|focus| (location, focus, None))
+                    crate::login::screen(state, x, y).and_then(|(output, point)| {
+                        let location = output.current_location().to_f64()
+                            + point.to_logical(output.current_scale().fractional_scale());
+                        state.hit(location).map(|focus| (location, focus, None))
+                    })
                 } else {
                     self.hit(state, x, y)
                         .map(|hit| (hit.location, hit.focus, Some(hit.window)))
@@ -670,49 +718,74 @@ impl State {
         {
             return;
         }
+        if remote.changing_monitors {
+            let mut left = 0;
+            let changes = requested
+                .into_iter()
+                .enumerate()
+                .map(|(index, size)| {
+                    let position = Some([left, 0]);
+                    left += size.w;
+                    winnerboard_core::DisplayConfig {
+                        id: DisplayId(index as u32 + 1),
+                        size: [size.w, size.h],
+                        scale: 100,
+                        rotation: 0,
+                        refresh: None,
+                        position,
+                    }
+                })
+                .collect::<Vec<_>>();
+            if let Err(error) = self.configure_displays(Some(backend), &changes) {
+                eprintln!("Remote monitor layout: {error}");
+                if let Some(remote) = &self.remote
+                    && let Err(error) = remote.disconnect()
+                {
+                    eprintln!("Remote disconnect: {error}");
+                }
+            }
+            return;
+        }
         let display = remote.display;
         let Some(output) = self.virtual_output(display) else {
             return;
         };
         let transform = output.current_transform();
-        let size = transform.invert().transform_size(requested);
+        let size = transform.invert().transform_size(requested[0]);
         if output.current_mode().is_some_and(|mode| mode.size != size) {
             let scale = (output.current_scale().fractional_scale() * 100.0).round() as u16;
-            if crate::outputs::mode_config(
-                output,
-                [size.w, size.h],
-                scale,
-                transform.degrees() as u16,
-                None,
-            )
-            .is_some()
-                && let Err(error) = self.change_display(
-                    backend,
-                    display,
-                    [size.w, size.h],
+            if let Err(error) = self.configure_displays(
+                Some(backend),
+                &[winnerboard_core::DisplayConfig {
+                    id: display,
+                    size: [size.w, size.h],
                     scale,
-                    transform.degrees() as u16,
-                    None,
-                )
-            {
+                    rotation: transform.degrees() as u16,
+                    refresh: None,
+                    position: None,
+                }],
+            ) {
                 eprintln!("Remote display: {error}");
             }
         }
     }
 
-    fn reset_login(&mut self, remote: &mut Remote) {
+    fn release_login_input(&mut self, remote: &mut Remote, resizing: bool) {
         self.cancel_input();
         if let Some(input) = &mut remote.login {
-            input.reset();
+            input.reset(resizing);
         }
         if let Some(mut pen) = remote.pen.take() {
+            remote.pen_blocked |= pen.down || pen.barrel;
             pen.leave(remote.start.elapsed().as_millis() as u32);
             remote.seat.tablet_seat().clear_tools();
         }
-        remote.pen_id = None;
-        remote.pen_blocked = false;
+        if !resizing || !remote.pen_blocked {
+            remote.pen_id = None;
+            remote.pen_blocked = false;
+        }
         remote.pending_resize = None;
-        remote.connection = None;
+        remote.changing_monitors = resizing;
     }
 
     pub fn remote_event(&mut self, event: RemoteInput) {
@@ -742,7 +815,8 @@ impl State {
                     false
                 }
                 RemoteInput::Disconnected if self.desktop.rdp_session => {
-                    self.reset_login(&mut remote);
+                    self.release_login_input(&mut remote, false);
+                    remote.connection = None;
                     false
                 }
                 RemoteInput::Connected(_) | RemoteInput::Disconnected => true,
@@ -767,7 +841,7 @@ impl State {
             return;
         };
         if self.desktop.rdp_session {
-            self.reset_login(&mut remote);
+            self.release_login_input(&mut remote, false);
             if remote.tablet.is_some() {
                 remote.seat.tablet_seat().clear_tablets();
             }

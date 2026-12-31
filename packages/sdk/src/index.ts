@@ -1,7 +1,7 @@
 import { createEffect, createRenderEffect, createSignal, onCleanup } from "solid-js";
 import {
   PROTOCOL_VERSION, type Action, type Command, type ContextMenu, type Display, type Gesture,
-  type Layout, type MotionRect, type Page, type PenSample, type Snapshot, type WidgetEntry, type Window, type WindowPreview, type Workspace,
+  type Layout, type MotionRect, type Page, type PenSample, type SlotEntry, type Snapshot, type WidgetEntry, type Window, type WindowPreview, type Workspace,
 } from "./protocol";
 
 export * from "./protocol";
@@ -230,9 +230,22 @@ export function desktop() {
   return snapshot()?.desktop;
 }
 
+export function slotEntry(location: Page | "shelf"): SlotEntry | undefined {
+  for (const { entry } of desktop()?.components ?? []) {
+    if (entry.mount === "slot" && entry.location === location) return entry;
+  }
+}
+
 export function widgetEntries(location: WidgetEntry["location"]) {
   return desktop()?.components.flatMap(({ entry }) =>
     entry.mount === "widget" && entry.location === location ? [entry] : []) ?? [];
+}
+
+export function pressWidget(entry: WidgetEntry, button = entry.buttons?.[0]?.id) {
+  const widget = desktop()?.components.find(c => c.entry === entry);
+  if (widget?.instance != null && button && entry.buttons?.some(b => b.id === button)) {
+    request({ pressWidget: { id: widget.id, instance: widget.instance, button } });
+  }
 }
 
 export function theme() {
@@ -242,6 +255,15 @@ export function theme() {
 
 export function accent() {
   return theme()?.accent ?? "teal";
+}
+
+export function accentStyle(selected: boolean, tint = false) {
+  if (!selected || desktop()?.settings.highContrast) return;
+  const rgb = accent();
+  if (typeof rgb === "string") return;
+  // The same signed color sits under dark text on rows and white text on buttons.
+  const scale = tint ? 0.24 : Math.min(1, 115 / Math.max(1, ...rgb));
+  return { bgColor: "#" + rgb.map(c => Math.round((tint ? 194 : 0) + scale * c).toString(16).padStart(2, "0")).join("") };
 }
 
 export function workspaces(): readonly Workspace[] {

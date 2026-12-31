@@ -3,7 +3,7 @@ import { getOps } from "@pocketjs/framework/host";
 import { Text, View } from "@pocketjs/framework/solid/components";
 import {
   activateWorkspace, activeDisplay, clock, desktop, displays, listOffset, onContextMenu, onShellKey, request, setList, showPage,
-  textField, widgetEntries, workspaces, type Desktop, type Widget, type WidgetEntry,
+  pressWidget, textField, widgetEntries, workspaces, type Desktop, type Widget, type WidgetEntry,
 } from "@winnerboard/sdk";
 import { AppIcon, Icon, SelectionMenu, TouchButton } from "@winnerboard/ui";
 import { Rows, clip, nextIndex, reveal, type Area } from "./panel";
@@ -14,24 +14,31 @@ function progressLabel(progress: number | null) {
 }
 
 export function WidgetCard(props: { entry: WidgetEntry; width: number; height: number }) {
+  const buttonWidth = () => Math.min(100, Math.max(48, Math.floor((props.width - 96) / (props.entry.buttons?.length || 1))));
+  const textWidth = () => props.width - 24 - (props.entry.buttons?.length ?? 0) * buttonWidth();
   return (
     <View class={desktop()?.settings.dark
-      ? "flex-col justify-center rounded-[16] bg-slate-800 px-3 gap-1 overflow-hidden"
-      : "flex-col justify-center rounded-[16] bg-white px-3 gap-1 overflow-hidden"}
+      ? "flex-row items-center rounded-[16] bg-slate-800 px-3 overflow-hidden"
+      : "flex-row items-center rounded-[16] bg-white px-3 overflow-hidden"}
       style={{ height: props.height, width: props.width }}>
-      <Text class={desktop()?.settings.dark ? "text-sm font-bold text-teal-100" : "text-sm font-bold text-teal-800"}>
-        {clip(props.entry.title, props.width - 24)}
-      </Text>
-      <Text class={desktop()?.settings.dark ? "text-lg text-white" : "text-lg text-slate-900"}>
-        {clip(props.entry.value, props.width - 24, "text-lg")}
-      </Text>
+      <View class="flex-col justify-center gap-1" style={{ width: textWidth() }}>
+        <Text class={desktop()?.settings.dark ? "text-sm font-bold text-teal-100" : "text-sm font-bold text-teal-800"}>
+          {clip(props.entry.title, textWidth())}
+        </Text>
+        <Text class={desktop()?.settings.dark ? "text-lg text-white" : "text-lg text-slate-900"}>
+          {clip(props.entry.value, textWidth(), "text-lg")}
+        </Text>
+      </View>
+      <For each={props.entry.buttons}>
+        {button => <TouchButton label={clip(button.label, buttonWidth() - 24)} onPress={() => pressWidget(props.entry, button.id)} />}
+      </For>
     </View>
   );
 }
 
 export function noticeCount() {
   const state = desktop();
-  return state ? state.notifications.length + Number(!!state.agent) + state.agentTasks.length
+  return state ? state.notifications.length + Number(!!state.agent) + Number(!!state.agentPrompt) + state.agentTasks.length
     + widgetEntries("notifications").length : 0;
 }
 
@@ -70,6 +77,7 @@ export function Notifications(props: Area) {
   const notices = createMemo(() => {
     const state = desktop()!;
     return [
+      ...state.agentPrompt && state.agent ? [{ ...state.agentPrompt, connection: state.agent.id }] : [],
       ...state.agent ? [state.agent] : [],
       ...[...groups()].flatMap(([key, group]) => key === unfolded() ? group : group[0]),
       ...state.agentTasks.map(([name, status, progress]): WidgetEntry => ({
@@ -79,6 +87,8 @@ export function Notifications(props: Area) {
     ];
   });
   const [index, setIndex] = createSignal(0);
+  const answer = (item: { connection: number; id: number }, approved: boolean) =>
+    request({ answerAgent: { connection: item.connection, id: item.id, approved } });
   const [reading, setReading] = createSignal<number>();
   const detail = createMemo(() => desktop()?.notifications.find(n => n.id === reading()));
   const [line, setLine] = createSignal(0);
@@ -169,12 +179,17 @@ export function Notifications(props: Area) {
       close();
       request({ notificationAction: { id: notice.id, key } });
     } : undefined;
+    const agent = desktop()?.agent;
     return {
       copy: () => { close(); request({ copyNotification: notice.id }); },
       search: () => open("launcher"),
       note: () => open("hub"),
       translate: appAction("translate"),
       explain: appAction("explain"),
+      agent: agent?.allowed && agent.permissions.includes("selection") ? () => {
+        close();
+        request({ shareNotification: { connection: agent.id, id: notice.id } });
+      } : undefined,
     };
   });
   onShellKey(key => {
@@ -182,7 +197,7 @@ export function Notifications(props: Area) {
     if (menu) {
       const buttons = [...Object.values(menu).filter(fn => fn !== undefined), close];
       if (key === "Escape" || key === "Backspace") close();
-      else if (key === "Enter" || key === " ") buttons[button()]();
+      else if (key === "Enter" || key === " ") buttons[button()]?.();
       else setButton(nextIndex(key, button(), buttons.length, Math.max(1, Math.floor(props.width / 88))));
       return;
     }
@@ -200,6 +215,8 @@ export function Notifications(props: Area) {
     }
     const notice = notices()[selected()];
     if (!notice) return;
+    if ("prompt" in notice && (key === "Enter" || key === "Backspace")) return answer(notice, key === "Enter");
+    if ("mount" in notice && (key === "Enter" || key === " ")) return pressWidget(notice, notice.buttons?.[key === "Enter" ? 0 : 1]?.id);
     if (key === "Enter" && "permissions" in notice) return openSettings("Agent access");
     if ((key === "Enter" || key === " ") && "actions" in notice) {
       if (key === "Enter" && notice.actions.length && (!siblings(notice) || unfolded() === source(notice))) {
@@ -226,7 +243,16 @@ export function Notifications(props: Area) {
           width={props.width} height={props.height} />
       }>
       <Show when={detail()} fallback={
-      <Rows {...props} items={notices()} row={row()} render={notice => "permissions" in notice ? (
+      <Rows {...props} items={notices()} row={row()} render={notice => "prompt" in notice ? (
+        <View class={dark() ? "w-full flex-col justify-center pl-3 bg-slate-800 rounded-[16]" : "w-full flex-col justify-center pl-3 bg-white rounded-[16]"}
+          style={{ height: row() - 8 }}>
+          <Text class={dark() ? "text-sm font-bold text-white" : "text-sm font-bold text-slate-900"}>{clip(notice.prompt, props.width - 24)}</Text>
+          <View class="flex-row items-center">
+            <TouchButton label="Decline" onPress={() => answer(notice, false)} />
+            <TouchButton label="Review" selected={notices()[selected()] === notice} onPress={() => answer(notice, true)} />
+          </View>
+        </View>
+      ) : "permissions" in notice ? (
         <View class={dark()
           ? notices()[selected()] === notice
             ? "w-full flex-col justify-center pl-3 gap-1 bg-teal-900 rounded-[16]"
@@ -440,6 +466,7 @@ export function Hub(props: Area) {
     }
     const id = selected();
     if (key === "Enter" && typeof id === "string") return id === "tasks" ? edit(id) : open(id, offset(id));
+    if (id && typeof id !== "string" && (key === "Enter" || key === " ")) return pressWidget(id, id.buttons?.[key === "Enter" ? 0 : 1]?.id);
     if (key.length === 1 && settings().widgets.includes("note")) {
       edit("note");
       field.key(key);

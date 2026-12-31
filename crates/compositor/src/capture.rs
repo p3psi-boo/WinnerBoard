@@ -541,6 +541,11 @@ impl Dispatch<Manager, ()> for State {
                 match target {
                     Some(Target::Output(output)) if state.capture.enabled => {
                         let authorized = match client.get_data::<crate::Client>().map(|c| c.role) {
+                            Some(Role::Rdp(DisplayId(1))) if output != &state.output => {
+                                (2..=state.extra.login_monitors)
+                                    .filter_map(|id| state.extra.output(DisplayId(id)))
+                                    .find(|&head| head == output)
+                            }
                             Some(
                                 Role::Capture
                                 | Role::CaptureOutput(DisplayId(1))

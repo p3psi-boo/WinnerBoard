@@ -14,7 +14,7 @@ use smithay::{
     utils::{Logical, Point, Rectangle},
 };
 use wayland_server::protocol::wl_surface::WlSurface;
-use winnerboard_core::{Action, agent::AgentPermission};
+use winnerboard_core::{Action, agent::AgentPermission, components::WidgetEffect};
 
 use crate::{
     State,
@@ -25,6 +25,7 @@ const PAD: i32 = 12;
 
 pub(crate) struct Consent {
     pub(crate) action: Action,
+    pub(crate) selection: Option<String>,
     pub(crate) area: Rectangle<i32, Logical>,
     pub(crate) buffer: MemoryRenderBuffer,
     pub(crate) deadline: Instant,
@@ -57,11 +58,12 @@ impl Consent {
                 for permission in &agent.permissions {
                     grants.push(match permission {
                         AgentPermission::Commands => "List commands in Launcher",
+                        AgentPermission::Selection => "Receive text you confirm each time",
                         AgentPermission::Status => "Read battery and network status",
                         AgentPermission::Desks => "Read and switch desks",
                         AgentPermission::Windows => "Read titles and focus windows",
                         AgentPermission::Display => "Create virtual displays",
-                        AgentPermission::Tasks => "Publish task updates",
+                        AgentPermission::Tasks => "Publish tasks and request decisions",
                     });
                 }
                 (
@@ -69,10 +71,63 @@ impl Consent {
                     grants.join("\n"),
                 )
             }
+            Action::AnswerAgent {
+                connection,
+                id,
+                approved: true,
+            } => {
+                let agent = state
+                    .desktop
+                    .agent
+                    .as_ref()
+                    .filter(|a| {
+                        a.id == connection
+                            && a.allowed
+                            && a.permissions.contains(&AgentPermission::Tasks)
+                    })
+                    .ok_or("No authorized agent")?;
+                let prompt = state
+                    .desktop
+                    .agent_prompt
+                    .as_ref()
+                    .filter(|p| p.id == id)
+                    .ok_or("No pending agent decision")?;
+                (
+                    format!("Reply yes to agent (PID {})?", agent.pid),
+                    prompt.prompt.clone(),
+                )
+            }
+            Action::ShareNotification { connection, id } => {
+                let text = state
+                    .agent_selection(connection, id)
+                    .ok_or("No selected text")?;
+                let pid = state
+                    .desktop
+                    .agent
+                    .as_ref()
+                    .ok_or("Agent disconnected")?
+                    .pid;
+                (
+                    format!("Send this text to agent (PID {pid})?"),
+                    text.to_owned(),
+                )
+            }
             Action::SendClipboard => (
                 "Allow remote access?".into(),
                 "Send your copied text to the remote client once.".into(),
             ),
+            Action::PressWidget(ref press) => {
+                let detail = match state.widget_effect(press) {
+                    Some(WidgetEffect::Fetch) => "Read the configured HTTPS data source once.",
+                    Some(WidgetEffect::Mute) => "Mute system audio.",
+                    Some(WidgetEffect::Unmute) => "Unmute system audio.",
+                    _ => return Err("No pending widget permission".into()),
+                };
+                (
+                    "Allow widget action?".into(),
+                    format!("{}\n{detail}", press.id),
+                )
+            }
             Action::ReceiveClipboard => (
                 "Allow remote access?".into(),
                 "Let the remote client replace your clipboard with its text once.".into(),
@@ -190,6 +245,7 @@ impl Consent {
             frame::buffer(image)
         };
         Ok(Self {
+            selection: matches!(action, Action::ShareNotification { .. }).then_some(body),
             area,
             buffer: paint(false)?,
             alternate: paint(true)?,

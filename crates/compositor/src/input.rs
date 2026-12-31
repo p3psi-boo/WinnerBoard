@@ -29,7 +29,7 @@ use smithay::{
     wayland::{compositor::get_parent, shell::wlr_layer::Layer},
 };
 
-use winnerboard_core::{DisplayKind, Page};
+use winnerboard_core::{DisplayKind, Page, SwipeAction};
 use winnerboard_motion::Axis as GestureAxis;
 
 use crate::{
@@ -55,9 +55,9 @@ pub struct Input {
     shortcuts: HashSet<Keycode>,
     touches: HashMap<TouchSlot, Option<ClientId>>,
     sequence: TouchSequence,
-    hub_candidate: Option<(Point<f64, Logical>, Duration)>,
+    edge_candidate: Option<(Edge, Point<f64, Logical>, Duration)>,
     scrolling: [Option<AxisSource>; 2],
-    pinching: bool,
+    pinch: Option<Pinch>,
     holding: bool,
     holding_slide: bool,
     swipe: Option<Swipe>,
@@ -96,10 +96,52 @@ enum Target {
     Overview,
 }
 
+struct Pinch {
+    device: String,
+    launcher_scale: Option<f64>,
+}
+
 struct Swipe {
-    fingers: u32,
+    begin: pointer::GestureSwipeBeginEvent,
+    device: String,
+    focus: Option<WlSurface>,
+    axes: [SwipeAction; 2],
     delta: Point<f64, Logical>,
-    target: Option<(Target, bool)>,
+    owner: SwipeOwner,
+}
+
+#[derive(Clone, Copy)]
+enum SwipeOwner {
+    Pending,
+    Application,
+    Slide(Target, bool),
+}
+
+impl Swipe {
+    fn resolve(&self, strip: Option<(bool, i32, usize, usize)>) -> SwipeOwner {
+        let x = self.delta.x.abs();
+        let y = self.delta.y.abs();
+        if x.max(y) < SWIPE_SLOP || x.max(y) <= x.min(y) * 1.5 {
+            return SwipeOwner::Pending;
+        }
+        let vertical = y > x;
+        let scrollable = strip.is_some_and(|(axis, _, _, last)| axis == vertical && last > 0);
+        let target = match self.axes[usize::from(vertical)] {
+            SwipeAction::Windows => Target::Window,
+            SwipeAction::Desks => Target::Workspace,
+            SwipeAction::Overview => Target::Overview,
+            SwipeAction::Strip if scrollable => Target::Strip,
+            SwipeAction::Application | SwipeAction::Strip => return SwipeOwner::Application,
+            SwipeAction::Auto => match (self.begin.fingers, vertical, strip) {
+                (4, true, _) => Target::Overview,
+                _ if scrollable => Target::Strip,
+                (_, _, Some((axis, ..))) if axis == vertical => Target::Window,
+                (3, _, Some(_)) | (3, true, None) => Target::Workspace,
+                _ => Target::Window,
+            },
+        };
+        SwipeOwner::Slide(target, vertical)
+    }
 }
 
 #[derive(Default)]
@@ -133,8 +175,20 @@ enum TouchSequence {
 #[derive(Clone, Copy)]
 enum Edge {
     Bottom,
-    Top,
-    Left,
+    Top(Page),
+    Left(Page),
+    Right(Page),
+}
+
+impl Edge {
+    fn movement(self, delta: Point<f64, Logical>) -> (f64, f64) {
+        match self {
+            Self::Bottom => (-delta.y, delta.x.abs()),
+            Self::Top(_) => (delta.y, delta.x.abs()),
+            Self::Left(_) => (delta.x, delta.y.abs()),
+            Self::Right(_) => (-delta.x, delta.y.abs()),
+        }
+    }
 }
 
 pub(crate) fn commits(distance: f64, speed: f64) -> bool {
@@ -258,12 +312,17 @@ impl State {
             && !self.lock.active()
             && self.frame_hit(location).is_none()
             && let Some((window, _)) = self.window_at(location)
+            && (self.desktop.page != Page::Desktop
+                || self.seat.get_keyboard().unwrap().current_focus().as_ref()
+                    != Some(window.toplevel().unwrap().wl_surface())
+                || self.wm.needs_raise(window))
         {
             self.focus(Some(window.clone()));
         }
     }
 
     fn cancel_client_touches(&mut self, touch: &touch::TouchHandle<State>) {
+        self.metrics.touch.end_contact();
         // Smithay 0.7 skips framed slots on cancel. Release its grab, then notify
         // the local seat's resources without advancing TouchTarget's sequence.
         touch.cancel(self);
@@ -298,6 +357,7 @@ impl State {
     }
 
     pub fn cancel_touches(&mut self) {
+        self.input.edge_candidate = None;
         self.cancel_swipe();
         self.input.clear_menu_click();
         self.dismiss_window_menu();
@@ -344,7 +404,14 @@ impl State {
     }
 
     fn end_pinch(&mut self, time: u32, cancelled: bool) {
-        if std::mem::take(&mut self.input.pinching) {
+        let Some(pinch) = self.input.pinch.take() else {
+            return;
+        };
+        if let Some(scale) = pinch.launcher_scale {
+            if !cancelled && scale <= 0.72 {
+                self.show_page(Page::Launcher);
+            }
+        } else {
             self.seat.get_pointer().unwrap().gesture_pinch_end(
                 self,
                 &pointer::GesturePinchEndEvent {
@@ -430,10 +497,25 @@ impl State {
         pointer.frame(self);
     }
 
-    fn system_swipe(&self, fingers: u32) -> bool {
-        (fingers == 4 || (fingers == 3 && !self.desktop.settings.three_finger_drag))
-            && self.input.buttons.is_empty()
-            && !self.seat.get_pointer().unwrap().is_grabbed()
+    fn swipe_axes<B: InputBackend>(
+        &self,
+        event: &impl GestureBeginEvent<B>,
+    ) -> Option<[SwipeAction; 2]> {
+        if !self.input.buttons.is_empty() || self.seat.get_pointer().unwrap().is_grabbed() {
+            return None;
+        }
+        let gestures = self.desktop.settings.gestures;
+        match event.fingers() {
+            3 => {
+                #[cfg(feature = "tty")]
+                let drag = self.tablet.blocks_three_finger_swipe(&event.device().id());
+                #[cfg(not(feature = "tty"))]
+                let drag = self.desktop.settings.three_finger_drag;
+                (!drag).then_some([gestures.three_horizontal, gestures.three_vertical])
+            }
+            4 => Some([gestures.four_horizontal, gestures.four_vertical]),
+            _ => Some([SwipeAction::Application; 2]),
+        }
     }
 
     fn visible_strip(&self) -> Option<(bool, i32, usize, usize)> {
@@ -534,8 +616,21 @@ impl State {
     }
 
     fn cancel_swipe(&mut self) {
-        if self.input.swipe.take().is_some() || std::mem::take(&mut self.input.holding_slide) {
-            self.restore_slide();
+        let holding = std::mem::take(&mut self.input.holding_slide);
+        match self.input.swipe.take() {
+            Some(swipe) if matches!(swipe.owner, SwipeOwner::Application) => {
+                self.seat.get_pointer().unwrap().gesture_swipe_end(
+                    self,
+                    &pointer::GestureSwipeEndEvent {
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time: swipe.begin.time,
+                        cancelled: true,
+                    },
+                );
+            }
+            Some(_) => self.restore_slide(),
+            None if holding => self.restore_slide(),
+            None => {}
         }
     }
 
@@ -734,6 +829,17 @@ impl State {
         {
             return;
         }
+        if pointer.current_focus().as_ref() != focus.as_ref().map(|(surface, _)| surface) {
+            if self
+                .input
+                .swipe
+                .as_ref()
+                .is_some_and(|s| matches!(s.owner, SwipeOwner::Application))
+            {
+                self.cancel_swipe();
+            }
+            self.end_pinch(time, true);
+        }
         self.redraw |= self.cursor.is_some() || self.consent.is_some();
         pointer.motion(
             self,
@@ -786,8 +892,26 @@ impl State {
             InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. }
         ) {
             self.idle_activity();
-            self.metrics.input(Instant::now());
+            if matches!(
+                event,
+                InputEvent::TouchDown { .. }
+                    | InputEvent::TouchMotion { .. }
+                    | InputEvent::TouchUp { .. }
+                    | InputEvent::TouchCancel { .. }
+                    | InputEvent::TouchFrame { .. }
+            ) {
+                self.metrics.touch_input();
+            } else {
+                self.metrics.input(Instant::now());
+            }
         }
+        let pending = std::mem::take(&mut self.redraw);
+        self.dispatch_input(event, mapped);
+        self.metrics.input_dispatched(self.redraw);
+        self.redraw |= pending;
+    }
+
+    fn dispatch_input<B: InputBackend>(&mut self, event: InputEvent<B>, mapped: Option<&Output>) {
         let usable = self.usable_area();
         let output = mapped.unwrap_or(&self.output);
         let position = |event: &dyn AbsolutePositionEvent<B>| {
@@ -1099,15 +1223,22 @@ impl State {
             InputEvent::PointerMotion { event } => {
                 let location = self.seat.get_pointer().unwrap().current_location() + event.delta();
                 let location = if let Some(output) = mapped {
-                    let size = crate::outputs::logical_size(output);
+                    let area = if self.lock.active() {
+                        Rectangle::from_size(crate::outputs::logical_size(output))
+                    } else {
+                        crate::occlusion::usable(output)
+                    };
                     location.constrain(
-                        Rectangle::new(output.current_location(), (size.w - 1, size.h - 1).into())
-                            .to_f64(),
+                        Rectangle::new(
+                            output.current_location() + area.loc,
+                            (area.size.w - 1, area.size.h - 1).into(),
+                        )
+                        .to_f64(),
                     )
                 } else {
-                    location
+                    self.clamp_pointer(location)
                 };
-                self.pointer_motion(self.clamp_pointer(location), event.time_msec());
+                self.pointer_motion(location, event.time_msec());
             }
             InputEvent::PointerButton { event } => {
                 let pointer = self.seat.get_pointer().unwrap();
@@ -1254,11 +1385,10 @@ impl State {
                 self.end_hold(event.time_msec(), true);
                 let speed = self.desktop.settings.scroll_speed;
                 #[cfg(feature = "tty")]
-                let speed = if self.tablet.is_mouse(&event.device().id()) {
-                    self.desktop.settings.mouse_scroll_speed
-                } else {
-                    speed
-                };
+                let speed = self
+                    .tablet
+                    .scroll_speed(&event.device().id())
+                    .unwrap_or(speed);
                 let speed = f64::from(speed) / 100.0;
                 let source = event.source();
                 if self
@@ -1321,8 +1451,19 @@ impl State {
                 let pointer = self.seat.get_pointer().unwrap();
                 let location = pointer.current_location();
                 self.pointer_motion(location, event.time_msec());
-                if pointer.current_focus().is_some() {
-                    self.input.pinching = true;
+                if self.desktop.settings.gestures.pinch_launcher
+                    && matches!(event.fingers(), 3 | 4)
+                    && self.swipe_axes::<B>(&event).is_some()
+                {
+                    self.input.pinch = Some(Pinch {
+                        device: event.device().id(),
+                        launcher_scale: Some(1.0),
+                    });
+                } else if pointer.current_focus().is_some() {
+                    self.input.pinch = Some(Pinch {
+                        device: event.device().id(),
+                        launcher_scale: None,
+                    });
                     pointer.gesture_pinch_begin(
                         self,
                         &pointer::GesturePinchBeginEvent {
@@ -1333,7 +1474,19 @@ impl State {
                     );
                 }
             }
-            InputEvent::GesturePinchUpdate { event } if self.input.pinching && !locked => {
+            InputEvent::GesturePinchUpdate { event } if !locked => {
+                let Some(pinch) = self
+                    .input
+                    .pinch
+                    .as_mut()
+                    .filter(|p| p.device == event.device().id())
+                else {
+                    return;
+                };
+                if let Some(scale) = &mut pinch.launcher_scale {
+                    *scale = event.scale();
+                    return;
+                }
                 self.seat.get_pointer().unwrap().gesture_pinch_update(
                     self,
                     &pointer::GesturePinchUpdateEvent {
@@ -1344,7 +1497,13 @@ impl State {
                     },
                 );
             }
-            InputEvent::GesturePinchEnd { event } => {
+            InputEvent::GesturePinchEnd { event }
+                if self
+                    .input
+                    .pinch
+                    .as_ref()
+                    .is_some_and(|p| p.device == event.device().id()) =>
+            {
                 self.end_pinch(event.time_msec(), locked || event.cancelled())
             }
             InputEvent::GestureHoldBegin { event }
@@ -1354,7 +1513,10 @@ impl State {
                     && self.input.touches.is_empty() =>
             {
                 self.prepare_frame(event.time_msec());
-                if self.system_swipe(event.fingers()) {
+                if self
+                    .swipe_axes::<B>(&event)
+                    .is_some_and(|axes| axes != [SwipeAction::Application; 2])
+                {
                     self.grab_slide(Duration::from_micros(event.time()));
                     self.input.holding_slide = true;
                 } else {
@@ -1382,76 +1544,116 @@ impl State {
                 if !locked
                     && self.menu.is_none()
                     && !self.frame_input.active()
-                    && self.input.touches.is_empty()
-                    && self.system_swipe(event.fingers()) =>
+                    && self.input.touches.is_empty() =>
             {
+                let Some(axes) = self.swipe_axes::<B>(&event) else {
+                    return;
+                };
                 self.prepare_frame(event.time_msec());
-                self.grab_slide(Duration::from_micros(event.time()));
-                self.input.swipe = Some(Swipe {
+                let pointer = self.seat.get_pointer().unwrap();
+                let focus = pointer.current_focus();
+                let begin = pointer::GestureSwipeBeginEvent {
+                    serial,
+                    time: event.time_msec(),
                     fingers: event.fingers(),
+                };
+                let owner = if axes == [SwipeAction::Application; 2] {
+                    if focus.is_none() {
+                        return;
+                    }
+                    pointer.gesture_swipe_begin(self, &begin);
+                    SwipeOwner::Application
+                } else {
+                    self.grab_slide(Duration::from_micros(event.time()));
+                    SwipeOwner::Pending
+                };
+                self.input.swipe = Some(Swipe {
+                    begin,
+                    device: event.device().id(),
+                    focus,
+                    axes,
                     delta: Point::default(),
-                    target: None,
+                    owner,
                 });
             }
-            InputEvent::GestureSwipeUpdate { event } => {
-                let visible = self.windows_visible();
-                let Some(swipe) = &mut self.input.swipe else {
+            InputEvent::GestureSwipeUpdate { event } if !locked => {
+                let Some(mut swipe) = self
+                    .input
+                    .swipe
+                    .take_if(|s| s.device == event.device().id())
+                else {
                     return;
                 };
                 swipe.delta += event.delta();
-                let ((target, vertical), movement) = if let Some(target) = swipe.target {
-                    (target, event.delta())
-                } else {
-                    let x = swipe.delta.x.abs();
-                    let y = swipe.delta.y.abs();
-                    if x.max(y) < 8.0 || x.max(y) <= x.min(y) * 1.5 {
-                        return;
-                    }
-                    let vertical = y > x;
-                    let target = match (
-                        swipe.fingers,
-                        vertical,
-                        if visible { self.wm.strip() } else { None },
-                    ) {
-                        (4, true, _) => Target::Overview,
-                        (_, _, Some((axis, _, _, last))) if axis == vertical => {
-                            if last > 0 {
-                                Target::Strip
-                            } else {
-                                Target::Window
-                            }
+                let mut movement = event.delta();
+                if matches!(swipe.owner, SwipeOwner::Pending) {
+                    swipe.owner = swipe.resolve(self.visible_strip());
+                    if matches!(swipe.owner, SwipeOwner::Application) {
+                        self.restore_slide();
+                        let pointer = self.seat.get_pointer().unwrap();
+                        if swipe.focus.is_none() || pointer.current_focus() != swipe.focus {
+                            return;
                         }
-                        (3, _, Some(_)) | (3, true, None) => Target::Workspace,
-                        _ => Target::Window,
-                    };
-                    swipe.target = Some((target, vertical));
-                    ((target, vertical), swipe.delta)
-                };
-                self.drag_slide(
-                    if vertical { movement.y } else { movement.x },
-                    Duration::from_micros(event.time()),
-                    vertical,
-                    target,
-                    usable.size,
-                );
+                        pointer.gesture_swipe_begin(self, &swipe.begin);
+                    }
+                    movement = swipe.delta;
+                }
+                match swipe.owner {
+                    SwipeOwner::Pending => {}
+                    SwipeOwner::Application => {
+                        self.seat.get_pointer().unwrap().gesture_swipe_update(
+                            self,
+                            &pointer::GestureSwipeUpdateEvent {
+                                time: event.time_msec(),
+                                delta: movement,
+                            },
+                        )
+                    }
+                    SwipeOwner::Slide(target, vertical) => self.drag_slide(
+                        if vertical { movement.y } else { movement.x },
+                        Duration::from_micros(event.time()),
+                        vertical,
+                        target,
+                        usable.size,
+                    ),
+                }
+                self.input.swipe = Some(swipe);
             }
             InputEvent::GestureSwipeEnd { event } => {
-                let Some(swipe) = self.input.swipe.take() else {
+                let Some(swipe) = self
+                    .input
+                    .swipe
+                    .take_if(|s| s.device == event.device().id())
+                else {
                     return;
                 };
-                let Some((target, vertical)) = swipe.target else {
-                    self.restore_slide();
-                    return;
-                };
-                let (along, cross) = if vertical {
-                    (swipe.delta.y, swipe.delta.x)
-                } else {
-                    (swipe.delta.x, swipe.delta.y)
-                };
-                if locked || event.cancelled() || along.abs() <= cross.abs() * 1.5 {
-                    self.restore_slide();
-                } else {
-                    self.finish_slide(target, vertical, Duration::from_micros(event.time()));
+                let cancelled = locked || event.cancelled();
+                match swipe.owner {
+                    SwipeOwner::Pending => self.restore_slide(),
+                    SwipeOwner::Application => self.seat.get_pointer().unwrap().gesture_swipe_end(
+                        self,
+                        &pointer::GestureSwipeEndEvent {
+                            serial,
+                            time: event.time_msec(),
+                            cancelled,
+                        },
+                    ),
+                    SwipeOwner::Slide(target, vertical) => {
+                        let (along, cross) = if vertical {
+                            (swipe.delta.y, swipe.delta.x)
+                        } else {
+                            (swipe.delta.x, swipe.delta.y)
+                        };
+                        if cancelled || along.abs() <= cross.abs() * 1.5 {
+                            self.restore_slide();
+                        } else {
+                            self.finish_slide(
+                                target,
+                                vertical,
+                                Duration::from_micros(event.time()),
+                            );
+                        }
+                    }
                 }
             }
             InputEvent::TouchDown { event } => {
@@ -1466,24 +1668,26 @@ impl State {
                     return;
                 };
                 contact.insert(None);
-                self.input.hub_candidate = None;
+                let first = self.input.touches.len() == 1;
+                self.input.edge_candidate = None;
                 #[cfg(feature = "tty")]
-                if self.input.touches.len() == 1
+                if first
                     && !locked
                     && self.desktop.settings.pen_only
                     && self.tablet.pen_near()
+                    && !self
+                        .hit(location)
+                        .is_some_and(|(surface, _)| self.tablet.pen_canvas(&surface))
                 {
                     self.input.sequence = TouchSequence::Failed;
                     return;
                 }
-                if self.input.touches.len() > 1
-                    && matches!(self.input.sequence, TouchSequence::Failed)
-                {
+                if !first && matches!(self.input.sequence, TouchSequence::Failed) {
                     return;
                 }
                 self.cancel_swipe();
                 if self.menu.is_some() {
-                    if self.input.touches.len() == 1 && !self.input.menu_left {
+                    if first && !self.input.menu_left {
                         self.input.touch_location = location;
                         self.input.sequence = TouchSequence::Menu;
                         self.menu_button(location, true);
@@ -1494,7 +1698,7 @@ impl State {
                     return;
                 }
                 let frame = self.frame_hit(location);
-                if self.input.touches.len() == 1 {
+                if first {
                     self.input.touch_location = location;
                     if self.frame_input.active()
                         || (frame.is_some()
@@ -1513,6 +1717,7 @@ impl State {
                         && !self
                             .fullscreen_handle()
                             .is_some_and(|handle| handle.to_f64().contains(location));
+                    let gestures = self.desktop.settings.gestures;
                     let edge = if locked
                         || !usable.to_f64().contains(location)
                         || self.over_keyboard(location)
@@ -1524,29 +1729,31 @@ impl State {
                         self.grab_slide(time);
                         Some(Edge::Bottom)
                     } else if local.y < f64::from(width) {
-                        Some(Edge::Top)
-                    } else if local.x < f64::from(width)
-                        && (self.desktop.page == Page::Home
-                            || (self.windows_visible() && self.wm.space().elements().len() == 0))
+                        gestures.top.page().map(Edge::Top)
+                    } else if local.x >= f64::from(usable.size.w - width)
+                        && gestures.right.page().is_some()
                     {
-                        Some(Edge::Left)
+                        gestures.right.page().map(Edge::Right)
+                    } else if (self.desktop.page == Page::Home
+                        || (self.desktop.page == Page::Desktop
+                            && self.wm.space().elements().len() == 0))
+                        && frame.is_none()
+                        && Rectangle::from_size(self.wm.work_area())
+                            .to_f64()
+                            .contains(local)
+                    {
+                        gestures.home.page().map(Edge::Left)
                     } else {
-                        if (self.desktop.page == Page::Home
-                            || (self.desktop.page == Page::Desktop
-                                && self.wm.space().elements().len() == 0))
-                            && frame.is_none()
-                            && Rectangle::from_size(self.wm.work_area())
-                                .to_f64()
-                                .contains(local)
-                        {
-                            self.input.hub_candidate = Some((location, time));
-                        }
                         None
                     };
                     self.input.sequence = match edge {
+                        Some(edge) if frame.is_none() && !matches!(edge, Edge::Bottom) => {
+                            self.input.edge_candidate = Some((edge, location, time));
+                            TouchSequence::Content
+                        }
                         Some(edge) => TouchSequence::Possible {
                             start: location,
-                            frame: frame.filter(|_| matches!(edge, Edge::Top)),
+                            frame: frame.filter(|_| !matches!(edge, Edge::Bottom)),
                             edge,
                             time,
                         },
@@ -1577,10 +1784,24 @@ impl State {
                 }
                 if matches!(self.input.sequence, TouchSequence::Content) {
                     let touch = self.seat.get_touch().unwrap();
-                    self.focus_at(location);
+                    if first {
+                        self.focus_at(location);
+                    }
+                    let target = self.hit(location);
+                    // Smithay routes every slot to the first surface until the grab ends.
+                    if !first
+                        && !touch
+                            .grab_start_data()
+                            .and_then(|grab| grab.focus)
+                            .zip(target.as_ref())
+                            .is_some_and(|((owner, _), (surface, _))| owner == *surface)
+                    {
+                        self.input.touches.remove(&slot);
+                        return;
+                    }
                     touch.down(
                         self,
-                        self.hit(location),
+                        target,
                         &touch::DownEvent {
                             slot,
                             location,
@@ -1590,6 +1811,7 @@ impl State {
                     );
                     if let Some((surface, _)) = touch.grab_start_data().and_then(|grab| grab.focus)
                     {
+                        self.metrics.touch.forward(&surface);
                         self.input
                             .touches
                             .insert(slot, surface.client().map(|client| client.id()));
@@ -1609,16 +1831,17 @@ impl State {
                 let now = Duration::from_micros(event.time());
                 self.input.touch_location = location;
                 if let TouchSequence::Content = self.input.sequence
-                    && let Some((start, time)) = self.input.hub_candidate
+                    && let Some((edge, start, time)) = self.input.edge_candidate
                 {
                     let delta = location - start;
                     if delta.x.abs().max(delta.y.abs()) >= SWIPE_SLOP {
-                        self.input.hub_candidate = None;
-                        if delta.x > delta.y.abs() {
+                        self.input.edge_candidate = None;
+                        let (inward, cross) = edge.movement(delta);
+                        if inward > cross * 1.5 {
                             self.cancel_client_touches(&self.seat.get_touch().unwrap());
                             self.input.sequence = TouchSequence::Possible {
                                 start,
-                                edge: Edge::Left,
+                                edge,
                                 time,
                                 frame: None,
                             };
@@ -1648,11 +1871,8 @@ impl State {
                             delta: Point::default(),
                         };
                     } else {
-                        let valid = match edge {
-                            Edge::Bottom => delta.y < 0.0,
-                            Edge::Top => !horizontal && delta.y > 0.0,
-                            Edge::Left => horizontal && delta.x > 0.0,
-                        };
+                        let (inward, cross) = edge.movement(delta);
+                        let valid = inward > cross;
                         if !valid && self.resume_edge_frame() {
                             self.frame_motion(location);
                             return;
@@ -1701,11 +1921,7 @@ impl State {
                         since,
                     } => {
                         *delta = location - *start;
-                        let distance = match edge {
-                            Edge::Bottom => -delta.y,
-                            Edge::Top => delta.y,
-                            Edge::Left => delta.x,
-                        };
+                        let (distance, _) = edge.movement(*delta);
                         let movement = distance - axis.position;
                         if movement != 0.0 {
                             axis.drag(movement, now);
@@ -1724,6 +1940,12 @@ impl State {
                     }
                     TouchSequence::Content => {
                         let touch = self.seat.get_touch().unwrap();
+                        if self.metrics.enabled
+                            && let Some((surface, _)) =
+                                touch.grab_start_data().and_then(|grab| grab.focus)
+                        {
+                            self.metrics.touch.forward(&surface);
+                        }
                         touch.motion(
                             self,
                             self.hit(location),
@@ -1738,6 +1960,9 @@ impl State {
                 }
             }
             InputEvent::TouchUp { event } if self.input.touches.remove(&event.slot()).is_some() => {
+                if self.input.touches.is_empty() {
+                    self.metrics.touch.end_contact();
+                }
                 self.input.frame_hold = None;
                 if matches!(
                     self.input.sequence,
@@ -1783,10 +2008,7 @@ impl State {
                         if matches!(edge, Edge::Bottom) {
                             self.restore_slide();
                         }
-                        let cross = match edge {
-                            Edge::Left => delta.y.abs(),
-                            _ => delta.x.abs(),
-                        };
+                        let (_, cross) = edge.movement(delta);
                         if axis.position > cross && commits(axis.position, axis.velocity_at(now)) {
                             self.show_page(match edge {
                                 Edge::Bottom
@@ -1798,13 +2020,12 @@ impl State {
                                     Page::Overview
                                 }
                                 Edge::Bottom => Page::Home,
-                                Edge::Top => Page::Controls,
-                                Edge::Left => Page::Hub,
+                                Edge::Top(page) | Edge::Left(page) | Edge::Right(page) => page,
                             });
                         }
                     }
                     TouchSequence::Possible {
-                        edge: Edge::Top | Edge::Left,
+                        edge: Edge::Top(_) | Edge::Left(_) | Edge::Right(_),
                         ..
                     } => {}
                     TouchSequence::Possible {

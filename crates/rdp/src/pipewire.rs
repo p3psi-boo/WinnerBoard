@@ -27,7 +27,7 @@ use tokio::sync::watch;
 pub async fn capture(
     fd: OwnedFd,
     node: u32,
-    frames: watch::Sender<Option<BitmapUpdate>>,
+    frames: watch::Sender<Option<crate::DesktopFrame>>,
 ) -> Result<()> {
     ensure!(
         node != 0 && node != pw::constants::ID_ANY,
@@ -41,7 +41,7 @@ pub async fn capture(
 fn run(
     fd: OwnedFd,
     node: u32,
-    frames: watch::Sender<Option<BitmapUpdate>>,
+    frames: watch::Sender<Option<crate::DesktopFrame>>,
     cancel: UnixStream,
 ) -> Result<()> {
     pw::init();
@@ -113,8 +113,11 @@ fn run(
                 return;
             };
             match bitmap(buffer.datas_mut(), size) {
-                Ok(Some(frame)) => {
-                    frames.send_replace(Some(frame));
+                Ok(Some(bitmap)) => {
+                    frames.send_replace(Some(crate::DesktopFrame {
+                        bitmap,
+                        monitors: Vec::new(),
+                    }));
                 }
                 Ok(None) => {}
                 Err(err) => fail(err),

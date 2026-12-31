@@ -11,13 +11,13 @@ pub struct Scroll {
     max: f64,
     axis: Axis,
     drag: Option<Drag>,
-    finger_start: Option<u32>,
+    finger: bool,
+    event_time: Duration,
     frame: Option<Instant>,
 }
 
 struct Drag {
     id: i32,
-    start: u32,
     x: f64,
     y: f64,
     captured: bool,
@@ -60,7 +60,7 @@ impl Scroll {
         if target >= 0.0 || max == 0.0 {
             self.axis.position = target;
             self.stop();
-        } else if self.drag.is_none() && self.finger_start.is_none() && self.axis.position > max {
+        } else if self.drag.is_none() && !self.finger && self.axis.position > max {
             self.axis.snap(max);
             if self.axis.is_animating() {
                 self.frame.get_or_insert_with(Instant::now);
@@ -70,7 +70,7 @@ impl Scroll {
 
     pub fn stop(&mut self) {
         self.drag = None;
-        self.finger_start = None;
+        self.finger = false;
         self.frame = None;
         self.axis.hold();
         self.axis.position = self.axis.position.clamp(0.0, self.max);
@@ -91,6 +91,21 @@ impl Scroll {
         true
     }
 
+    // Extend Wayland's wrapping millisecond clock across consecutive gestures.
+    fn timestamp(&mut self, time: u32) -> Duration {
+        self.event_time +=
+            Duration::from_millis(time.wrapping_sub(self.event_time.as_millis() as u32) as u64);
+        self.event_time
+    }
+
+    fn begin(&mut self, time: Duration) {
+        self.frame = None;
+        if !(0.0..=self.max).contains(&self.axis.position) {
+            self.axis.hold();
+        }
+        self.axis.begin(time);
+    }
+
     pub fn finger(
         &mut self,
         [x, y]: [f64; 2],
@@ -99,30 +114,27 @@ impl Scroll {
         stop: bool,
         reduce_motion: bool,
     ) -> bool {
-        let start = match self.finger_start {
-            Some(start) => start,
-            None if delta != 0.0 && self.contains(x, y) => {
-                self.frame = None;
-                self.axis.begin(Duration::ZERO);
-                self.finger_start = Some(time);
-                time
-            }
-            None => return false,
-        };
-        let elapsed = Duration::from_millis(time.wrapping_sub(start) as u64);
+        if !self.finger && (delta == 0.0 || !self.contains(x, y)) {
+            return false;
+        }
+        let timestamp = self.timestamp(time);
+        if !self.finger {
+            self.begin(timestamp);
+            self.finger = true;
+        }
         if delta != 0.0 {
             self.axis
-                .drag_bounded(delta, elapsed, 0.0, self.max, self.height * 0.25);
+                .drag_bounded(delta, timestamp, 0.0, self.max, self.height * 0.25);
         }
         if stop {
-            self.finger_start = None;
-            self.release(elapsed, reduce_motion);
+            self.finger = false;
+            self.release(timestamp, reduce_motion);
         }
         true
     }
 
     pub fn cancel_finger(&mut self) {
-        if self.finger_start.is_some() {
+        if self.finger {
             self.stop();
         }
     }
@@ -133,16 +145,10 @@ impl Scroll {
             return false;
         }
         let captured = self.axis.is_animating();
-        self.finger_start = None;
-        self.frame = None;
-        self.axis.begin(Duration::ZERO);
-        self.drag = Some(Drag {
-            id,
-            start: time,
-            x,
-            y,
-            captured,
-        });
+        self.finger = false;
+        let time = self.timestamp(time);
+        self.begin(time);
+        self.drag = Some(Drag { id, x, y, captured });
         captured
     }
 
@@ -156,31 +162,25 @@ impl Scroll {
         }
         drag.captured = true;
         drag.y = y;
-        self.axis.drag_bounded(
-            delta,
-            Duration::from_millis(time.wrapping_sub(drag.start) as u64),
-            0.0,
-            self.max,
-            self.height * 0.25,
-        );
+        let time = self.timestamp(time);
+        self.axis
+            .drag_bounded(delta, time, 0.0, self.max, self.height * 0.25);
         true
     }
 
     pub fn up(&mut self, id: i32, time: u32, reduce_motion: bool) {
-        if let Some(drag) = self.drag.take_if(|d| d.id == id) {
-            self.release(
-                Duration::from_millis(time.wrapping_sub(drag.start) as u64),
-                reduce_motion,
-            );
+        if self.drag.take_if(|d| d.id == id).is_some() {
+            let time = self.timestamp(time);
+            self.release(time, reduce_motion);
         }
     }
 
-    fn release(&mut self, elapsed: Duration, reduce_motion: bool) {
+    fn release(&mut self, timestamp: Duration, reduce_motion: bool) {
         if reduce_motion {
             self.stop();
             return;
         }
-        self.axis.release_at(elapsed, self.height * 6.0);
+        self.axis.release_at(timestamp, self.height * 6.0);
         self.rebound();
         self.frame = self.axis.is_animating().then(Instant::now);
     }
@@ -209,6 +209,6 @@ impl Scroll {
     }
 
     pub fn settled(&self) -> bool {
-        self.drag.is_none() && self.finger_start.is_none() && !self.animating()
+        self.drag.is_none() && !self.finger && !self.animating()
     }
 }

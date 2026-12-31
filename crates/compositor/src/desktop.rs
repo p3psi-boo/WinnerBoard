@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     env, io,
     os::{fd::OwnedFd, unix::net::UnixDatagram},
     process::{Command, Stdio},
@@ -20,7 +20,9 @@ use smithay::{
 use winnerboard_core::{
     Action, App, AppPage, DeviceMode, MAX_APP_ICONS, MAX_SNAPSHOT_SIZE, Page, ServiceAccess,
     Session,
-    components::{Component, ComponentInput, Theme},
+    components::{
+        Accent, Component, ComponentInput, Theme, WidgetEffect, WidgetLocation, WidgetPress,
+    },
 };
 use winnerboard_session::{Event, Request, SavedDesktop, persistence};
 
@@ -36,15 +38,48 @@ pub(crate) struct Service {
 impl Service {
     pub(crate) fn try_send(&self, request: Request) -> io::Result<()> {
         let mut pending = self.pending.lock().unwrap();
-        // Reserve one slot per revocable capability and one for the latest widget state.
+        // Revocation and component policy changes must precede queued actions.
         match request {
             Request::Revoke(access) => {
                 pending.retain(|r| !matches!(r, Request::Revoke(a) if *a == access));
                 pending.push_front(request);
             }
-            Request::RunWidgets(_) => {
-                pending.retain(|r| !matches!(r, Request::RunWidgets(_)));
+            Request::RunWidgets(run) => {
+                let mut paused = false;
+                pending.retain(|r| {
+                    paused |= matches!(r, Request::RunWidgets(false));
+                    !matches!(r, Request::RunWidgets(_))
+                        && (run || !matches!(r, Request::PressWidget(_)))
+                });
+                let at = pending
+                    .iter()
+                    .take_while(|r| {
+                        matches!(r, Request::Revoke(_) | Request::DisabledComponents(_))
+                    })
+                    .count();
+                pending.insert(at, request);
+                if run && paused {
+                    pending.insert(at, Request::RunWidgets(false));
+                }
+            }
+            Request::DisabledComponents(ref ids) => {
+                // Keep one stop barrier and the latest policy, even under backpressure.
+                let mut retired = BTreeSet::new();
+                pending.retain(|r| match r {
+                    Request::DisabledComponents(old) => {
+                        retired.extend(old.difference(ids).cloned());
+                        false
+                    }
+                    Request::PressWidget(p) => !ids.contains(&p.id),
+                    _ => true,
+                });
+                if !retired.is_empty() {
+                    retired.extend(ids.iter().cloned());
+                }
                 pending.push_front(request);
+                if !retired.is_empty() {
+                    pending.push_front(Request::DisabledComponents(retired));
+                }
             }
             _ if pending.len() >= 32 => return Err(io::ErrorKind::WouldBlock.into()),
             _ => pending.push_back(request),
@@ -76,6 +111,7 @@ fn shell_app(app: &App) -> App {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Appearance {
+    pub accent: Option<[u8; 3]>,
     pub dark: bool,
     pub large_text: bool,
     pub contrast: bool,
@@ -161,6 +197,11 @@ impl State {
     pub(crate) fn supported_components(&self) -> impl Iterator<Item = &Component> {
         self.desktop.components.iter().filter(move |component| {
             self.desktop.settings.use_components
+                && !self
+                    .desktop
+                    .settings
+                    .disabled_components
+                    .contains(&component.id)
                 && component.inputs.iter().any(|kind| match kind {
                     ComponentInput::Pointer => self.seat.get_pointer().is_some(),
                     ComponentInput::Keyboard => self.seat.get_keyboard().is_some(),
@@ -179,12 +220,13 @@ impl State {
     }
 
     pub fn apply_layout_policy(&mut self) {
+        let size = self.usable_area().size;
         let compact = match self.desktop.settings.device_mode {
+            DeviceMode::Auto if self.desktop.tablet_mode && size.w < 960 => Some(true),
             DeviceMode::Auto | DeviceMode::Paper => None,
             DeviceMode::Compact => Some(true),
             DeviceMode::Desktop => Some(false),
         };
-        let size = self.usable_area().size;
         self.desktop.can_pin_hub =
             compact != Some(true) && size.w >= 960 && size.h >= 480 && size.w >= size.h;
         let previous = self.desktop.hub_width;
@@ -233,6 +275,12 @@ impl State {
         let paper = settings.device_mode == DeviceMode::Paper;
         let theme = self.theme(width);
         Appearance {
+            accent: theme.and_then(|t| match t.accent {
+                Accent::Rgb(rgb) => Some(rgb),
+                Accent::Amber => Some([217, 119, 6]),
+                Accent::Indigo => Some([79, 70, 229]),
+                Accent::Teal => None,
+            }),
             dark: !paper && theme.map_or(settings.dark, |t| t.dark),
             large_text: settings.large_text || theme.is_some_and(|t| t.large_text),
             contrast: paper
@@ -290,7 +338,12 @@ impl State {
             Ok(Some(saved)) => {
                 self.desktop.settings = saved.settings;
                 self.wm.restore_desks(saved.desks, saved.layouts);
+                self.extra.saved = saved.outputs;
+                self.pointer_profiles = saved.pointer_profiles;
+                #[cfg(feature = "tty")]
+                self.apply_input_settings();
                 if self.desktop.settings.restore_session {
+                    self.wm.restore_columns(saved.columns);
                     self.sessions.load(saved.sessions);
                 }
                 if self.desktop.can_launch && self.desktop.settings.restore_session {
@@ -419,6 +472,14 @@ impl State {
                 state.desktop.query.clear();
                 state.desktop.notifications.clear();
                 state.desktop.components.clear();
+                if state.consent.as_ref().is_some_and(|dialog| {
+                    matches!(
+                        dialog.action,
+                        Action::ShareNotification { .. } | Action::PressWidget(_)
+                    )
+                }) {
+                    state.decide(false);
+                }
                 state.paint_menu();
                 state.redraw = true;
                 state.desktop.system = Default::default();
@@ -438,6 +499,11 @@ impl State {
             },
         )?;
         self.service = Some(Service { pending, wake });
+        if self.component_dir.is_some() && !self.desktop.settings.disabled_components.is_empty() {
+            self.request(Request::DisabledComponents(
+                self.desktop.settings.disabled_components.clone(),
+            ));
+        }
         self.sync_widget_activity();
         Ok(())
     }
@@ -455,6 +521,13 @@ impl State {
             writer.submit(SavedDesktop {
                 version: 2,
                 desks: self.wm.desks.clone(),
+                outputs: self.saved_outputs(),
+                pointer_profiles: self.pointer_profiles.clone(),
+                columns: if self.desktop.settings.restore_session {
+                    self.wm.saved_columns()
+                } else {
+                    Vec::new()
+                },
                 sessions: if self.desktop.settings.restore_session {
                     self.sessions
                         .snapshot()
@@ -641,10 +714,24 @@ impl State {
             }
             Event::Components(components) => {
                 self.desktop.components = components;
+                if let Some(dialog) = &self.consent
+                    && let Action::PressWidget(press) = &dialog.action
+                    && self.widget_effect(press).is_none()
+                {
+                    self.decide(false);
+                }
                 self.paint_menu();
                 self.redraw = true;
             }
-            Event::Notifications(notices) => self.desktop.notifications = notices,
+            Event::Notifications(notices) => {
+                self.desktop.notifications = notices;
+                if let Some(dialog) = &self.consent
+                    && let Action::ShareNotification { connection, id } = dialog.action
+                    && self.agent_selection(connection, id) != dialog.selection.as_deref()
+                {
+                    self.decide(false);
+                }
+            }
             Event::Controls {
                 volume,
                 muted,
@@ -677,6 +764,27 @@ impl State {
             || (self.desktop.page == Page::Desktop
                 && self.desktop.hub_width > 0
                 && !self.wm.front_fullscreen())
+    }
+
+    pub(crate) fn widget_effect(&self, press: &WidgetPress) -> Option<WidgetEffect> {
+        let (location, effect) = self
+            .components(self.usable_area().size.w)
+            .find_map(|component| component.button(press))?;
+        let visible = match location {
+            WidgetLocation::Home => {
+                self.desktop.page == Page::Home
+                    || (self.desktop.page == Page::Desktop && !self.wm.front_fullscreen())
+            }
+            WidgetLocation::Shelf => !self.wm.front_fullscreen() || self.home,
+            WidgetLocation::Hub => self.hub_visible(),
+            WidgetLocation::Notifications => self.desktop.page == Page::Notifications,
+        };
+        let granted = match effect {
+            WidgetEffect::Update => true,
+            WidgetEffect::Fetch => self.desktop.can_network,
+            WidgetEffect::Mute | WidgetEffect::Unmute => self.desktop.can_control_system,
+        };
+        (visible && granted && !self.lock_requested && !self.locker_running).then_some(effect)
     }
 
     pub fn windows_visible(&self) -> bool {
@@ -760,7 +868,9 @@ impl State {
             ServiceAccess::Hub => {
                 self.hub_config = None;
                 self.desktop.hub_available = false;
-                self.desktop.can_network = false;
+                if self.component_dir.is_none() {
+                    self.desktop.can_network = false;
+                }
                 self.desktop.hub = Default::default();
             }
             ServiceAccess::Annotations => {
@@ -924,6 +1034,14 @@ impl State {
             dialog.focus.filter(Resource::is_alive),
             SERIAL_COUNTER.next_serial(),
         );
+        if let Action::AnswerAgent { connection, id, .. } = dialog.action {
+            self.answer_agent(
+                connection,
+                id,
+                approved && self.desktop.page == Page::Notifications,
+            );
+            return;
+        }
         if !approved {
             if let Action::AcceptAgent(id) = dialog.action {
                 self.revoke_agent(id);
@@ -934,8 +1052,18 @@ impl State {
             Action::EndSession => self.running = false,
             Action::RecoverShell => self.recover_shell(),
             Action::AcceptAgent(id) if self.desktop.page == Page::Settings => self.accept_agent(id),
+            Action::ShareNotification { connection, id } => {
+                if let Some(text) = dialog.selection
+                    && self.agent_selection(connection, id) == Some(text.as_str())
+                {
+                    self.queue_agent_event(winnerboard_core::agent::AgentEvent::Selection(text));
+                }
+            }
             Action::SendClipboard => self.send_clipboard(),
             Action::ReceiveClipboard => self.receive_clipboard(),
+            Action::PressWidget(press) if self.widget_effect(&press).is_some() => {
+                self.request(Request::PressWidget(press))
+            }
             Action::Annotate { select }
                 if self.desktop.page == Page::Pen && self.desktop.can_annotate =>
             {
@@ -973,6 +1101,25 @@ impl State {
                 self.request_consent(action)
             }
             Action::RevokeAgent(id) => self.revoke_agent(id),
+            Action::ShareNotification { .. } if self.desktop.page == Page::Notifications => {
+                self.request_consent(action)
+            }
+            Action::AnswerAgent {
+                connection,
+                id,
+                approved,
+            } if self.desktop.page == Page::Notifications => {
+                if approved {
+                    self.request_consent(action);
+                } else {
+                    self.answer_agent(connection, id, false);
+                }
+            }
+            Action::PressWidget(press) => match self.widget_effect(&press) {
+                Some(WidgetEffect::Update) => self.request(Request::PressWidget(press)),
+                Some(_) => self.request_consent(Action::PressWidget(press)),
+                None => {}
+            },
             Action::RevokeAccess(access) if self.desktop.page == Page::Settings => {
                 self.revoke_access(access)
             }
@@ -1093,7 +1240,8 @@ impl State {
             Action::UndoLayout => self.undo_layout(),
             Action::CreateDisplay { .. }
             | Action::RemoveDisplay(_)
-            | Action::SetDisplay { .. }
+            | Action::SetDisplay(_)
+            | Action::ConfigureDisplays(_)
             | Action::AssignDisplay { .. } => self.display_action(action),
             Action::ActivateWorkspace(id) => self.activate_workspace(id),
             Action::FocusWindow(id) => self.focus_window(id),
@@ -1204,6 +1352,24 @@ impl State {
                         self.sync_widget_activity();
                         self.redraw = true;
                     }
+                    Action::SetComponent { id, enabled } if self.component_dir.is_some() => {
+                        let disabled = &mut settings.disabled_components;
+                        if enabled {
+                            if !disabled.remove(&id) {
+                                return;
+                            }
+                        } else if disabled.len()
+                            >= winnerboard_core::components::MAX_DISABLED_COMPONENTS
+                            || !self.desktop.components.iter().any(|c| c.id == id)
+                            || !disabled.insert(id)
+                        {
+                            return;
+                        }
+                        let ids = disabled.clone();
+                        self.request(Request::DisabledComponents(ids));
+                        self.paint_menu();
+                        self.redraw = true;
+                    }
                     Action::ReduceMotion(enabled) => settings.reduce_motion = enabled,
                     Action::HighContrast(enabled) => {
                         settings.high_contrast = enabled;
@@ -1225,6 +1391,7 @@ impl State {
                     }
                     Action::RestoreSession(value) => settings.restore_session = value,
                     Action::PenOnly(value) => settings.pen_only = value,
+                    Action::Gestures(bindings) if bindings.valid() => settings.gestures = bindings,
                     Action::WorkspaceSwipe(value) => settings.workspace_swipe = value,
                     Action::PinHub(value) => settings.pin_hub = value,
                     Action::EdgeWidth(value @ 8..=32) => settings.edge_width = value,
@@ -1232,14 +1399,11 @@ impl State {
                     Action::FullscreenGestures(value) => settings.fullscreen_gestures = value,
                     Action::ResetGestures => {
                         let defaults = winnerboard_core::Settings::default();
+                        settings.gestures = defaults.gestures;
                         settings.workspace_swipe = defaults.workspace_swipe;
                         settings.edge_width = defaults.edge_width;
                         settings.overview_delay = defaults.overview_delay;
                         settings.fullscreen_gestures = defaults.fullscreen_gestures;
-                    }
-                    Action::ScrollSpeed(speed @ 25..=300) => settings.scroll_speed = speed,
-                    Action::MouseScrollSpeed(speed @ 25..=300) => {
-                        settings.mouse_scroll_speed = speed
                     }
                     Action::AddTask(task)
                         if settings.tasks.len() < 32
@@ -1271,6 +1435,16 @@ impl State {
                     Action::SaveNote(note) if note.len() <= 768 => settings.note = note,
                     input => {
                         match input {
+                            Action::ScrollSpeed(speed @ 25..=300) => settings.scroll_speed = speed,
+                            Action::MouseScrollSpeed(speed @ 25..=300) => {
+                                settings.mouse_scroll_speed = speed
+                            }
+                            #[cfg(feature = "tty")]
+                            Action::SetPointer { id, options } => {
+                                if !self.set_pointer(id, options) {
+                                    return;
+                                }
+                            }
                             Action::TouchpadSpeed(speed @ -100..=100) => {
                                 settings.touchpad_speed = speed
                             }
@@ -1287,9 +1461,7 @@ impl State {
                             _ => return,
                         }
                         #[cfg(feature = "tty")]
-                        {
-                            self.desktop.can_drag_three = self.apply_input_settings();
-                        }
+                        self.apply_input_settings();
                     }
                 }
                 self.wm.changed = true;

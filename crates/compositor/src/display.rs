@@ -11,6 +11,7 @@ use std::{collections::HashMap, env, fs::File, io::Read};
 use smithay::{
     backend::{
         allocator::Fourcc,
+        egl::{ffi::egl, wrap_egl_call_bool},
         renderer::{
             Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer, TextureMapping,
             damage::{Error, OutputDamageTracker, RenderOutputResult},
@@ -28,14 +29,20 @@ use smithay::{
         },
         winit::{WinitEvent, WinitGraphicsBackend, init_from_attributes},
     },
-    desktop::{Space, layer_map_for_output, space::render_output, utils::send_frames_surface_tree},
+    desktop::{
+        Space, layer_map_for_output, space::space_render_elements, utils::send_frames_surface_tree,
+    },
     input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::EventLoop,
         pixman::Image,
         wayland_server::{DisplayHandle, Resource},
-        winit::{dpi::PhysicalSize, window::Window},
+        winit::{
+            dpi::PhysicalSize,
+            raw_window_handle::{HasWindowHandle, RawWindowHandle},
+            window::Window,
+        },
     },
     utils::{Clock, Logical, Monotonic, Physical, Point, Rectangle, Size, Transform},
     wayland::compositor::with_states,
@@ -53,7 +60,12 @@ const CLEAR: [f32; 4] = [0.89, 0.95, 0.96, 1.0];
 const PREVIEW_CLEAR: [f32; 4] = [241.0 / 255.0, 245.0 / 255.0, 249.0 / 255.0, 1.0];
 
 enum Target {
-    Nested(Box<WinitGraphicsBackend<GlesRenderer>>),
+    Nested {
+        backend: Box<WinitGraphicsBackend<GlesRenderer>>,
+        cursor: CursorIcon,
+        set_interval: bool,
+        swap: SwapDamage,
+    },
     Virtual(PixmanRenderer, Image<'static, 'static>),
     #[cfg(feature = "tty")]
     Physical(Box<crate::tty::Tty>),
@@ -72,6 +84,12 @@ pub struct Backend {
     damage: OutputDamageTracker,
 }
 
+#[derive(Default)]
+pub(crate) struct SwapDamage {
+    groups: Option<Box<[OutputDamageTracker; 2]>>,
+    regions: Vec<Rectangle<i32, Physical>>,
+}
+
 render_elements! {
     WindowElement<R> where R: ImportAll + ImportMem;
     Client=WaylandSurfaceRenderElement<R>,
@@ -83,9 +101,10 @@ render_elements! {
 }
 
 render_elements! {
-    PanelElement<'a, R> where R: ImportAll + ImportMem;
+    PanelElement<'a, R, L> where R: ImportAll + ImportMem;
     System=WindowElement<R>,
     Window=CropRenderElement<&'a WindowElement<R>>,
+    Layer=&'a L,
 }
 
 #[cfg(feature = "tty")]
@@ -385,6 +404,7 @@ pub(crate) fn render<'a, R: Renderer + ImportAll + ImportMem>(
     framebuffer: &mut R::Framebuffer<'_>,
     age: usize,
     damage: &'a mut OutputDamageTracker,
+    swap: Option<&'a mut SwapDamage>,
 ) -> Result<RenderOutputResult<'a>, Error<R::Error>>
 where
     R::TextureId: Send + Clone + 'static,
@@ -500,23 +520,49 @@ where
             }
         }
     }
-    render_output(
-        &state.output,
+    let boundary = elements.len();
+    let layers = space_render_elements(
         renderer,
-        framebuffer,
-        1.0,
-        age,
         std::iter::empty::<&Space<smithay::desktop::Window>>(),
-        &elements,
-        damage,
-        CLEAR,
-    )
+        &state.output,
+        1.0,
+    )?;
+    elements.extend(layers.iter().map(PanelElement::Layer));
+    let mut result = damage.render_output(renderer, framebuffer, age, &elements, CLEAR)?;
+    if let Some(swap) = swap
+        && let Some(drawn) = result.damage
+    {
+        // Occlusion can change the z-index of the entire Shell. Keep the full
+        // back-buffer repair, but report only changes within each stack to EGL.
+        let groups = swap.groups.get_or_insert_with(|| {
+            Box::new(std::array::from_fn(|_| {
+                OutputDamageTracker::from_output(&state.output)
+            }))
+        });
+        swap.regions.clear();
+        let (windows, layers) = elements.split_at(boundary);
+        for (tracker, group) in groups.iter_mut().zip([windows, layers]) {
+            if let (Some(changed), _) = tracker.damage_output(1, group)? {
+                swap.regions.extend_from_slice(changed);
+            }
+        }
+        let area = |rects: &[Rectangle<i32, Physical>]| {
+            rects
+                .iter()
+                .map(|r| i64::from(r.size.w) * i64::from(r.size.h))
+                .sum::<i64>()
+        };
+        if age > 0 && !swap.regions.is_empty() && area(&swap.regions) < area(drawn) {
+            result.damage = Some(&swap.regions);
+        }
+    }
+    Ok(result)
 }
 
 impl Backend {
     pub(crate) fn gles(&mut self) -> Option<&mut GlesRenderer> {
         match &mut self.target {
-            Target::Nested(backend) => Some(backend.renderer()),
+            Target::Nested { backend, .. } => Some(backend.renderer()),
             Target::Virtual(..) => None,
             #[cfg(feature = "tty")]
             Target::Physical(tty) => Some(tty.gles()),
@@ -584,7 +630,15 @@ impl Backend {
                 })?;
             let size = backend.window_size();
             (
-                Target::Nested(Box::new(backend)),
+                Target::Nested {
+                    set_interval: matches!(
+                        backend.window().window_handle()?.as_raw(),
+                        RawWindowHandle::Wayland(_)
+                    ),
+                    backend: Box::new(backend),
+                    cursor: CursorIcon::Default,
+                    swap: SwapDamage::default(),
+                },
                 Mode {
                     size,
                     refresh: 60_000,
@@ -607,34 +661,36 @@ impl Backend {
         Ok((Self { target, damage }, output, kind))
     }
 
-    pub fn resize_virtual(&mut self, state: &mut State, mode: Mode) -> crate::Result<()> {
+    pub fn resize_virtual(&mut self, size: Size<i32, Physical>) -> crate::Result<()> {
         let Target::Virtual(renderer, image) = &mut self.target else {
             return Err("Cannot resize a nested output as a virtual display".into());
         };
-        let size = mode.size;
-        if state.output.current_mode().unwrap().size != size {
-            *image = renderer.create_buffer(Fourcc::Xrgb8888, (size.w, size.h).into())?;
-            state.resize_physical(mode);
-        } else {
-            set_mode(&state.output, mode);
-        }
+        *image = renderer.create_buffer(Fourcc::Xrgb8888, (size.w, size.h).into())?;
         Ok(())
     }
 
-    pub fn draw(&mut self, state: &mut State) -> crate::Result<()> {
+    pub fn draw(&mut self, state: &mut State, primary_due: bool) -> crate::Result<()> {
         let output = state.output.clone();
 
         match &mut self.target {
             #[cfg(feature = "tty")]
-            Target::Physical(backend) => backend.draw(state, &mut self.damage)?,
-            Target::Nested(backend) => {
-                backend
-                    .window()
-                    .set_cursor(if state.consent.is_some() && !state.lock.active() {
-                        CursorIcon::Default
-                    } else {
-                        state.frame_cursor()
-                    });
+            Target::Physical(backend) => backend.draw(state, &mut self.damage, primary_due)?,
+            _ if !primary_due => return Ok(()),
+            Target::Nested {
+                backend,
+                cursor,
+                set_interval,
+                swap,
+            } => {
+                let icon = if state.consent.is_some() && !state.lock.active() {
+                    CursorIcon::Default
+                } else {
+                    state.frame_cursor()
+                };
+                if *cursor != icon {
+                    backend.window().set_cursor(icon);
+                    *cursor = icon;
+                }
                 let size = output.current_mode().unwrap().size;
                 let scale = output.current_scale().fractional_scale();
                 let rotation = output.current_transform().invert();
@@ -643,15 +699,37 @@ impl Backend {
                 let mode = (size, smithay::utils::Scale::from(scale), transform);
                 if self.damage.mode().try_into().ok() != Some(mode) {
                     self.damage = OutputDamageTracker::new(size, scale, transform);
+                    swap.groups = None;
+                }
+                if state.lock.active() {
+                    swap.groups = None;
                 }
                 let age = backend.buffer_age().unwrap_or(0);
                 let (result, copy) = {
                     let (renderer, mut framebuffer) = backend.bind()?;
-                    let result = render(state, renderer, &mut framebuffer, age, &mut self.damage)?;
+                    let result = render(
+                        state,
+                        renderer,
+                        &mut framebuffer,
+                        age,
+                        &mut self.damage,
+                        Some(swap),
+                    )?;
                     let copy = state.copy_output(renderer, &framebuffer, result.damage.is_some());
                     (result, copy)
                 };
                 if let Some(damage) = result.damage {
+                    // The compositor already paces submissions. A second wait on the
+                    // parent Wayland frame callback blocks input on this same thread.
+                    if *set_interval && backend.egl_surface().is_current() {
+                        *set_interval = false;
+                        // SAFETY: the nested renderer just made this draw surface current.
+                        if let Err(error) = wrap_egl_call_bool(|| unsafe {
+                            egl::SwapInterval(egl::GetCurrentDisplay(), 0)
+                        }) {
+                            eprintln!("Nested EGL swap interval: {error}");
+                        }
+                    }
                     let extent = rotation.transform_size(size);
                     let damage: Vec<_> = damage
                         .iter()
@@ -668,7 +746,7 @@ impl Backend {
                     state.consent_ready = state.consent.is_some() && !state.lock.active();
                     state.lock.presented();
                 } else {
-                    state.discard_output(&output);
+                    state.discard_feedback(&output);
                 }
                 // GLES map_texture makes a surfaceless context current; swap the window first.
                 if let Some(mapping) = copy {
@@ -678,7 +756,7 @@ impl Backend {
             }
             Target::Virtual(renderer, image) => {
                 let mut framebuffer = renderer.bind(image)?;
-                let result = render(state, renderer, &mut framebuffer, 1, &mut self.damage)?;
+                let result = render(state, renderer, &mut framebuffer, 1, &mut self.damage, None)?;
                 if result.damage.is_some() {
                     state.presentation_submitted(&output, &result.states);
                     state.presentation_shown(
@@ -690,7 +768,7 @@ impl Backend {
                     state.consent_ready = state.consent.is_some() && !state.lock.active();
                     state.lock.presented();
                 } else {
-                    state.discard_output(&output);
+                    state.discard_feedback(&output);
                 }
                 if let Some(mapping) =
                     state.copy_output(renderer, &framebuffer, result.damage.is_some())
@@ -910,8 +988,9 @@ impl State {
         }
         self.cancel_touches();
         let size = mode.size;
+        let previous = self.output_size();
         set_mode(&self.output, mode);
-        self.arrange_outputs();
+        self.arrange_outputs(Some(previous));
         self.lock.resize(self.output_size().to_physical(1));
         self.capture.resize_main(&self.output, size);
         self.arrange_layers();
@@ -925,7 +1004,7 @@ impl State {
         (self.local_desk(point)?.id == desk).then_some(point)
     }
 
-    pub fn frame(&mut self, time: Duration) {
+    pub fn frame(&mut self, time: Duration, primary_due: bool) {
         let cursor = match self.cursor.as_ref().map(|c| &c.image) {
             Some(CursorImageStatus::Surface(surface))
                 if surface.is_alive()
@@ -947,6 +1026,9 @@ impl State {
                         .then(|| output.clone())
                 });
             }
+        }
+        if !primary_due {
+            return;
         }
         if self.lock.active() {
             if let Some(surface) = self.lock.surface() {

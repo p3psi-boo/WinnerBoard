@@ -143,13 +143,9 @@ impl State {
         else {
             return;
         };
-        let text = if notice.body.is_empty() {
-            &notice.summary
-        } else {
-            &notice.body
-        };
+        let text = notice.text();
         if valid(text) {
-            let text = Arc::from(text.as_str());
+            let text = Arc::from(text);
             self.clipboard.selection_changed();
             self.set_clipboard_selection(&text);
             self.clipboard.notification = Some(text);

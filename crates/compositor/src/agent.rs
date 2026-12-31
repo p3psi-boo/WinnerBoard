@@ -24,7 +24,8 @@ use smithay::{
 use winnerboard_core::{
     Action, AgentInfo, Command, MAX_SNAPSHOT_SIZE, PROTOCOL_VERSION, Page,
     agent::{
-        AgentAction, AgentDesk, AgentEncoder, AgentPermission, AgentState, AgentStatus, AgentWindow,
+        AgentAction, AgentDesk, AgentEncoder, AgentEvent, AgentPermission, AgentState, AgentStatus,
+        AgentWindow,
     },
 };
 
@@ -88,7 +89,8 @@ struct Peer {
     output: Vec<u8>,
     deadline: Instant,
     encoder: AgentEncoder,
-    invocations: VecDeque<String>,
+    events: VecDeque<AgentEvent>,
+    last_prompt: u32,
     dirty: bool,
 }
 
@@ -275,12 +277,16 @@ impl State {
             }
             self.desktop.agent = None;
             self.desktop.agent_tasks.clear();
+            self.desktop.agent_prompt = None;
             self.desktop.agent_commands.clear();
-            if self
-                .consent
-                .as_ref()
-                .is_some_and(|dialog| matches!(dialog.action, Action::AcceptAgent(_)))
-            {
+            if self.consent.as_ref().is_some_and(|dialog| {
+                matches!(
+                    dialog.action,
+                    Action::AcceptAgent(_)
+                        | Action::AnswerAgent { .. }
+                        | Action::ShareNotification { .. }
+                )
+            }) {
                 self.decide(false);
             }
             self.wm.changed = true;
@@ -301,14 +307,69 @@ impl State {
                 .agent_commands
                 .iter()
                 .any(|command| command.0 == id)
-            && let Some(agent) = &mut self.agent
+        {
+            self.queue_agent_event(AgentEvent::Invoke(id));
+        }
+    }
+
+    pub fn answer_agent(&mut self, connection: u32, id: u32, approved: bool) {
+        if self.running
+            && !self.lock.active()
+            && !self.lock_requested
+            && let Some(info) = &self.desktop.agent
+            && info.id == connection
+            && info.allowed
+            && info.permissions.contains(&AgentPermission::Tasks)
+            && self
+                .desktop
+                .agent_prompt
+                .as_ref()
+                .is_some_and(|prompt| prompt.id == id)
+        {
+            self.desktop.agent_prompt = None;
+            self.wm.changed = true;
+            self.queue_agent_event(AgentEvent::Decision { id, approved });
+        }
+    }
+
+    pub(crate) fn agent_selection(&self, connection: u32, id: u32) -> Option<&str> {
+        if self.desktop.page != Page::Notifications
+            || !self.running
+            || self.lock.active()
+            || self.lock_requested
+            || self.locker_running
+        {
+            return None;
+        }
+        self.desktop.agent.as_ref().filter(|agent| {
+            agent.id == connection
+                && agent.allowed
+                && agent.permissions.contains(&AgentPermission::Selection)
+        })?;
+        let text = self
+            .desktop
+            .notifications
+            .iter()
+            .find(|n| n.id == id)?
+            .text();
+        (!text.trim().is_empty()
+            && text.len() <= 4096
+            && !text.chars().any(|c| {
+                (c.is_control() && c != '\n')
+                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            }))
+        .then_some(text)
+    }
+
+    pub(crate) fn queue_agent_event(&mut self, event: AgentEvent) {
+        if let Some(agent) = &mut self.agent
             && let Some(peer) = &mut agent.peer
         {
-            if peer.invocations.len() >= 16 {
+            if peer.events.len() >= 16 {
                 self.disconnect_agent();
                 return;
             }
-            peer.invocations.push_back(id);
+            peer.events.push_back(event);
             if agent.schedule().is_err() {
                 self.disconnect_agent();
             }
@@ -358,7 +419,8 @@ impl State {
             output: Vec::new(),
             deadline: Instant::now() + Duration::from_secs(60),
             encoder: AgentEncoder::default(),
-            invocations: VecDeque::new(),
+            events: VecDeque::new(),
+            last_prompt: 0,
             dirty: false,
         });
         self.desktop.agent = Some(AgentInfo {
@@ -394,7 +456,7 @@ impl State {
         };
         if !peer.output.is_empty()
             || peer.dirty
-            || !peer.invocations.is_empty()
+            || !peer.events.is_empty()
             || peer.input.contains(&b'\n')
         {
             agent.schedule()?;
@@ -471,8 +533,9 @@ impl State {
             peer.encoder
                 .update(self.wm.scope, &info.permissions, fields, &mut peer.output)?;
         }
-        if ready && let Some(id) = peer.invocations.pop_front() {
-            peer.encoder.invoke(self.wm.scope, &id, &mut peer.output)?;
+        if ready && let Some(event) = peer.events.pop_front() {
+            peer.encoder
+                .event(self.wm.scope, &event, &mut peer.output)?;
         }
         if ready && !peer.output.is_empty() {
             peer.deadline = Instant::now() + Duration::from_secs(2);
@@ -498,7 +561,7 @@ impl State {
                 workspace,
                 size: [w, h],
             } if allowed(AgentPermission::Display) => {
-                self.extend((w, h).into(), Some(workspace))?;
+                self.extend((w, h).into(), Some(workspace), None)?;
             }
             AgentAction::AgentCommands(mut commands)
                 if allowed(AgentPermission::Commands) && commands.len() <= 12 =>
@@ -520,6 +583,18 @@ impl State {
                     *title = title.trim().to_owned();
                 }
                 self.desktop.agent_commands = commands;
+                self.wm.changed = true;
+            }
+            AgentAction::AgentPrompt(prompt)
+                if allowed(AgentPermission::Tasks)
+                    && self.desktop.agent_prompt.is_none()
+                    && prompt.id > peer.last_prompt
+                    && !prompt.prompt.trim().is_empty()
+                    && prompt.prompt.len() <= 192
+                    && !prompt.prompt.contains(char::is_control) =>
+            {
+                peer.last_prompt = prompt.id;
+                self.desktop.agent_prompt = Some(prompt);
                 self.wm.changed = true;
             }
             AgentAction::AgentTask {

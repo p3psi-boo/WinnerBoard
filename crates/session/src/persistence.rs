@@ -1,4 +1,4 @@
-use crate::SavedDesktop;
+use crate::{OutputKey, SavedDesktop};
 use std::{
     env, fs,
     io::{self, Read, Write},
@@ -74,6 +74,45 @@ fn validate(value: &SavedDesktop) -> io::Result<()> {
         || !(1..=16).contains(&desks.len())
         || desks.len() != value.layouts.len()
         || !known(value.workspace)
+        || value.columns.len() > desks.len()
+        || value.columns.iter().enumerate().any(|(i, (id, _))| {
+            !known(*id) || value.columns[..i].iter().any(|(other, _)| other == id)
+        })
+        || value.pointer_profiles.len() > 64
+        || value.pointer_profiles.iter().any(|(key, options)| {
+            key.is_empty()
+                || key.len() > 256
+                || key.chars().any(char::is_control)
+                || !options.valid()
+        })
+        || value.outputs.len() > 16
+        || value.outputs.iter().enumerate().any(|(i, output)| {
+            !known(output.workspace)
+                || value.outputs[..i]
+                    .iter()
+                    .any(|other| other.key == output.key)
+                || output
+                    .position
+                    .is_some_and(|p| p.into_iter().any(|v| v.unsigned_abs() > 32768))
+                || !matches!(output.rotation, 0 | 90 | 180 | 270)
+                || !(100..=300).contains(&output.scale)
+                || !output.scale.is_multiple_of(25)
+                || match &output.key {
+                    OutputKey::Connector(name) => {
+                        name.is_empty() || name.len() > 128 || name.chars().any(char::is_control)
+                    }
+                    OutputKey::Virtual(n) | OutputKey::Extension(n) => !(1..=7).contains(n),
+                    OutputKey::Primary(_) => false,
+                }
+                || (matches!(
+                    output.key,
+                    OutputKey::Virtual(_)
+                        | OutputKey::Extension(_)
+                        | OutputKey::Primary(winnerboard_core::DisplayKind::Virtual)
+                ) && (!(320..=4096).contains(&output.size[0])
+                    || !(240..=4096).contains(&output.size[1])
+                    || !(24_000..=120_000).contains(&output.refresh)))
+        })
         || desks.iter().enumerate().any(|(i, (id, name))| {
             id.0 == 0
                 || desks[..i].iter().any(|(other, _)| other == id)
@@ -82,6 +121,12 @@ fn validate(value: &SavedDesktop) -> io::Result<()> {
                 || name.chars().any(char::is_control)
         })
         || settings.pinned.len() > 8
+        || settings.disabled_components.len()
+            > winnerboard_core::components::MAX_DISABLED_COMPONENTS
+        || settings
+            .disabled_components
+            .iter()
+            .any(|id| !winnerboard_core::components::valid_id(id))
         || settings.recent.len() > 6
         || settings.note.len() > 768
         || settings.tasks.len() > 32
@@ -99,6 +144,7 @@ fn validate(value: &SavedDesktop) -> io::Result<()> {
         || !matches!(settings.grid, 0 | 2..=4)
         || !(25..=300).contains(&settings.scroll_speed)
         || !(25..=300).contains(&settings.mouse_scroll_speed)
+        || !settings.gestures.valid()
         || !(8..=32).contains(&settings.edge_width)
         || !(150..=750).contains(&settings.overview_delay)
         || settings.auto_lock_minutes > 120

@@ -2,6 +2,16 @@ use serde::{Deserialize, Serialize};
 use winnerboard_motion::Spring;
 
 pub const COMPONENT_SDK_VERSION: u16 = 1;
+pub const MAX_DISABLED_COMPONENTS: usize = 64;
+
+pub fn valid_id(id: &str) -> bool {
+    id != "trusted"
+        && id.len() <= 64
+        && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"._-".contains(&c))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -16,6 +26,9 @@ pub enum ComponentInput {
 #[serde(rename_all = "lowercase")]
 pub enum ComponentPermission {
     Compute,
+    Storage,
+    Network,
+    System,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +42,12 @@ pub struct Component<E = Entry> {
     pub max_width: u16,
     pub inputs: Vec<ComponentInput>,
     pub permissions: Vec<ComponentPermission>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub instance: Option<u32>,
     pub entry: E,
 }
 
@@ -42,6 +61,22 @@ impl Component {
             Entry::Theme(theme) => Some(theme),
             _ => None,
         }
+    }
+
+    pub fn button(&self, press: &WidgetPress) -> Option<(WidgetLocation, WidgetEffect)> {
+        if self.id != press.id || self.instance != Some(press.instance) {
+            return None;
+        }
+        let Entry::Widget {
+            location, buttons, ..
+        } = &self.entry
+        else {
+            return None;
+        };
+        buttons
+            .iter()
+            .find(|button| button.id == press.button)
+            .map(|button| (*location, button.effect))
     }
 }
 
@@ -70,6 +105,8 @@ pub enum Accent {
     Teal,
     Amber,
     Indigo,
+    #[serde(untagged)]
+    Rgb([u8; 3]),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,9 +120,88 @@ pub enum WidgetLocation {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+pub enum SlotLocation {
+    Home,
+    Shelf,
+    Launcher,
+    Overview,
+    Hub,
+    Controls,
+    Notifications,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum SlotItem {
+    Pinned {},
+    Running {},
+    Workspaces {},
+    Widgets {},
+    Page { page: crate::Page },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WidgetEffect {
+    #[default]
+    Update,
+    Fetch,
+    Mute,
+    Unmute,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WidgetButton {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub effect: WidgetEffect,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WidgetPress {
+    pub id: String,
+    pub instance: u32,
+    pub button: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum MotionCurve {
     Smooth,
     Spring,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LayoutSlot {
+    /// x, y, width, height in ten-thousandths of the available work area.
+    pub rect: [u16; 4],
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub spring_percent: Option<u8>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub motion_curve: Option<MotionCurve>,
+}
+
+impl LayoutSlot {
+    pub fn spring(self, base: Spring) -> Spring {
+        Spring {
+            percent: self.spring_percent.unwrap_or(base.percent),
+            bounce: self
+                .motion_curve
+                .map_or(base.bounce, |c| c == MotionCurve::Spring),
+        }
+    }
 }
 
 fn optional<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
@@ -150,13 +266,22 @@ impl Theme {
 )]
 pub enum Entry {
     Theme(Theme),
+    Slot {
+        location: SlotLocation,
+        columns: u8,
+        items: Vec<SlotItem>,
+    },
     Widget {
         location: WidgetLocation,
         title: String,
         value: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        buttons: Vec<WidgetButton>,
     },
     Layout {
         columns: u8,
         gap: u8,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        slots: Vec<LayoutSlot>,
     },
 }
