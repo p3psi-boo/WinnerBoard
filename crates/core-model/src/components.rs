@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use winnerboard_motion::Spring;
 
 pub const COMPONENT_SDK_VERSION: u16 = 1;
 
@@ -80,8 +81,17 @@ pub enum WidgetLocation {
     Notifications,
 }
 
-fn optional_u8<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<u8>, D::Error> {
-    u8::deserialize(input).map(Some)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MotionCurve {
+    Smooth,
+    Spring,
+}
+
+fn optional<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,22 +108,37 @@ pub struct Theme {
     pub symbolic_icons: bool,
     #[serde(
         default,
-        deserialize_with = "optional_u8",
+        deserialize_with = "optional",
         skip_serializing_if = "Option::is_none"
     )]
     pub corner_radius: Option<u8>,
     #[serde(
         default,
-        deserialize_with = "optional_u8",
+        deserialize_with = "optional",
         skip_serializing_if = "Option::is_none"
     )]
     pub touch_size: Option<u8>,
     #[serde(
         default,
-        deserialize_with = "optional_u8",
+        deserialize_with = "optional",
         skip_serializing_if = "Option::is_none"
     )]
     pub spring_percent: Option<u8>,
+    #[serde(
+        default,
+        deserialize_with = "optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub motion_curve: Option<MotionCurve>,
+}
+
+impl Theme {
+    pub fn spring(&self) -> Spring {
+        Spring {
+            percent: self.spring_percent.unwrap_or(100),
+            bounce: self.motion_curve == Some(MotionCurve::Spring),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -403,6 +403,9 @@ impl CompositorHandler for State {
                         with_renderer_surface_state(&root, |state| state.surface_size())
                     && size.h > 0
                 {
+                    if surface == &root && self.desktop.page != winnerboard_core::Page::Overview {
+                        self.transitions.overview = None;
+                    }
                     self.wm.resize(&self.output, Some(size.h));
                 }
             }

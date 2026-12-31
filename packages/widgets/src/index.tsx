@@ -1,7 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import { Text, View } from "@pocketjs/framework/solid/components";
+import { Text, View, useViewport } from "@pocketjs/framework/solid/components";
 import {
-  activateWorkspace, activeWorkspace, desktop, displays, focusWindow, listOffset, onShellGesture, onShellKey, onWindowPreviews,
+  activateWorkspace, activeWorkspace, desktop, displays, focusWindow, listOffset, motionRect, onShellGesture, onShellKey, onWindowPreviews,
   request, setLayout, setList, showPage, textField, workspaces, type Action, type App, type Layout, type Page, type Window, type WindowPreview,
 } from "@winnerboard/sdk";
 import { AppIcon, Icon, TouchButton, type SymbolName } from "@winnerboard/ui";
@@ -33,6 +33,7 @@ export function launcherHeight(width: number) {
 }
 
 export function Launcher(props: Area) {
+  const viewport = useViewport();
   const page = () => desktop()?.appPage;
   const [query, setQuery] = createSignal(page()?.query ?? desktop()?.query ?? "");
   const [editing, setEditing] = createSignal(false);
@@ -98,7 +99,15 @@ export function Launcher(props: Area) {
       if (typeof item.action === "object" && "invokeAgent" in item.action) showPage("desktop");
     }
     else if (editing()) request({ setPinned: { id: item.id, pinned: !pinned(item) } });
-    else request({ launch: item.id });
+    else {
+      const index = items().indexOf(item);
+      const cell = Math.floor(props.width / count());
+      const compact = row() === 48;
+      const size = compact ? 32 : 44;
+      const x = props.left + index % count() * cell + (compact ? 12 : (cell - size) / 2);
+      const y = props.top + header() + Math.floor(index / count()) * row() - listOffset() + (compact ? 6 : 9);
+      request({ launchFrom: { app: item.id, rect: motionRect(viewport(), x, y, size, size) } });
+    }
   };
   const waiting = () => {
     const current = page();

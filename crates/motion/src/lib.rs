@@ -1,4 +1,70 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Spring {
+    pub percent: u8,
+    pub bounce: bool,
+}
+
+impl Default for Spring {
+    fn default() -> Self {
+        Self {
+            percent: 100,
+            bounce: false,
+        }
+    }
+}
+
+/// A single clock for all channels of a transform. Retarget from the last
+/// displayed sample, not from the previous destination or an idle interval.
+#[derive(Clone, Copy, Debug)]
+pub struct Transition<const N: usize> {
+    axes: [Axis; N],
+    last: Option<Instant>,
+}
+
+impl<const N: usize> Transition<N> {
+    pub fn new(values: [f64; N]) -> Self {
+        Self {
+            axes: values.map(|position| Axis {
+                position,
+                ..Axis::default()
+            }),
+            last: None,
+        }
+    }
+
+    pub fn retarget(&mut self, values: [f64; N], now: Instant) {
+        for (axis, target) in self.axes.iter_mut().zip(values) {
+            axis.snap(target);
+        }
+        if self.axes.iter().any(Axis::is_animating) {
+            self.last.get_or_insert(now);
+        } else {
+            self.last = None;
+        }
+    }
+
+    pub fn values(&self) -> [f64; N] {
+        self.axes.map(|axis| axis.position)
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.last.is_some()
+    }
+
+    pub fn advance(&mut self, now: Instant, spring: Spring) {
+        let Some(last) = self.last else { return };
+        for axis in &mut self.axes {
+            axis.advance(now.saturating_duration_since(last), Some(spring));
+        }
+        self.last = self
+            .axes
+            .iter()
+            .any(Axis::is_animating)
+            .then_some(now.max(last));
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Axis {
@@ -127,7 +193,7 @@ impl Axis {
         }
     }
 
-    pub fn advance(&mut self, elapsed: Duration, spring_percent: Option<u8>) {
+    pub fn advance(&mut self, elapsed: Duration, spring: Option<Spring>) {
         let dt = elapsed.as_secs_f64();
         match self.motion {
             Motion::Coasting => {
@@ -140,11 +206,24 @@ impl Axis {
             }
             Motion::Snapping(target) => {
                 let offset = self.position - target;
-                let rate = 28.0 * f64::from(spring_percent.unwrap_or(100)) / 100.0;
+                let spring = spring.unwrap_or_default();
+                let rate = 28.0 * f64::from(spring.percent) / 100.0;
                 let decay = (-rate * dt).exp();
-                let step = (self.velocity + rate * offset) * dt;
-                self.position = target + (offset + step) * decay;
-                self.velocity = (self.velocity - rate * step) * decay;
+                // Exact damped solution, including when several refreshes were skipped.
+                let (cos, sin_over_frequency) = if spring.bounce {
+                    let (sin, cos) = (rate * dt).sin_cos();
+                    (cos, sin / rate)
+                } else {
+                    (1.0, dt)
+                };
+                let step = (self.velocity + rate * offset) * sin_over_frequency;
+                let restoring = if spring.bounce {
+                    rate * rate * offset * sin_over_frequency
+                } else {
+                    0.0
+                };
+                self.position = target + (offset * cos + step) * decay;
+                self.velocity = (self.velocity * cos - rate * step - restoring) * decay;
                 self.snap(target);
             }
             Motion::Dragging { .. } | Motion::Idle => {}

@@ -422,6 +422,12 @@ impl Tty {
     pub fn draw(&mut self, state: &mut State, damage: &mut OutputDamageTracker) -> Result<()> {
         let gpu = &mut *self.gpu.borrow_mut();
         if gpu.paused {
+            crate::display::clear_scene::<GlesRenderer>(&state.output);
+            for (output, id) in state.extra.outputs() {
+                if state.extra.physical_desk(id) {
+                    crate::display::clear_scene::<GlesRenderer>(output);
+                }
+            }
             state.discard_presentation();
             return Ok(());
         }
@@ -430,6 +436,7 @@ impl Tty {
             state.scale_changed();
         }
         if gpu.outputs.is_empty() {
+            crate::display::clear_scene::<GlesRenderer>(&state.output);
             state.discard_output(&state.output.clone());
         }
         if state.lock.active()
@@ -450,6 +457,7 @@ impl Tty {
                 None => &state.output,
             };
             if !state.power.requested(screen) {
+                crate::display::clear_scene::<GlesRenderer>(screen);
                 if output.powered != Some(false) {
                     if let Err(error) = output.surface.surface().clear() {
                         eprintln!("Disabling DRM output: {error}");

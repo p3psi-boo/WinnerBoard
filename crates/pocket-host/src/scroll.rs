@@ -194,9 +194,10 @@ impl Scroll {
         }
     }
 
-    pub fn advance(&mut self, now: Instant, spring_percent: Option<u8>) -> f64 {
+    pub fn advance(&mut self, now: Instant, spring: Option<winnerboard_motion::Spring>) -> f64 {
         if let Some(last) = self.frame {
-            self.axis.advance(now - last, spring_percent);
+            self.axis
+                .advance(now.saturating_duration_since(last), spring);
             self.rebound();
             self.frame = self.axis.is_animating().then_some(now);
         }
@@ -205,5 +206,9 @@ impl Scroll {
 
     pub fn animating(&self) -> bool {
         self.axis.is_animating()
+    }
+
+    pub fn settled(&self) -> bool {
+        self.drag.is_none() && self.finger_start.is_none() && !self.animating()
     }
 }

@@ -103,13 +103,14 @@ impl State {
         if point.y >= f64::from(work.h) {
             return None;
         }
-        let client = space.element_under(point);
+        let client = crate::animation::window_under(space, point);
         for window in space.elements().rev() {
             let area = space.element_geometry(window)?;
+            let local = crate::animation::inverse(window, area, point);
             let width = area.size.w.min(work.w);
             let height = area.size.h + HEIGHT;
-            let x = point.x.floor() as i32 - area.loc.x;
-            let y = point.y.floor() as i32 - area.loc.y + HEIGHT;
+            let x = local.x.floor() as i32 - area.loc.x;
+            let y = local.y.floor() as i32 - area.loc.y + HEIGHT;
             let near = (-EDGE..width + EDGE).contains(&x) && (-EDGE..height + EDGE).contains(&y);
             // Where the outer grip is clipped, leave a narrow grip inside the work area.
             let edge = x < 0
@@ -126,7 +127,7 @@ impl State {
             if let Some((_, origin)) = client.filter(|(target, _)| *target == window)
                 && (!resize
                     || window
-                        .surface_under(point - origin.to_f64(), WindowSurfaceType::POPUP)
+                        .surface_under(point - origin, WindowSurfaceType::POPUP)
                         .is_some())
             {
                 return None;
@@ -170,6 +171,7 @@ impl State {
         window: &Window,
         area: Rectangle<i32, Logical>,
         appearance: Appearance,
+        alpha: f32,
     ) -> Result<Vec<MemoryRenderBufferRenderElement<R>>, R::Error>
     where
         R::TextureId: Send + Clone + 'static,
@@ -239,14 +241,37 @@ impl State {
                 }
             }
         }
-        let (_, buffer) = cache.as_ref().unwrap();
+        drop(cache);
+        Self::cached_frame(renderer, window, area, alpha)
+    }
+
+    pub(crate) fn cached_frame<R: ImportMem>(
+        renderer: &mut R,
+        window: &Window,
+        area: Rectangle<i32, Logical>,
+        alpha: f32,
+    ) -> Result<Vec<MemoryRenderBufferRenderElement<R>>, R::Error>
+    where
+        R::TextureId: Send + Clone + 'static,
+    {
+        let Some(cache) = window
+            .user_data()
+            .get::<RefCell<Option<(Style, MemoryRenderBuffer)>>>()
+        else {
+            return Ok(Vec::new());
+        };
+        let cache = cache.borrow();
+        let Some((style, buffer)) = cache.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let width = style.width;
         let mut elements = Vec::with_capacity(4);
         let mut slice = |x, y, sx, sy, w, h, target_h| {
             elements.push(MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 (f64::from(area.loc.x + x), f64::from(area.loc.y + y)),
                 buffer,
-                None,
+                Some(alpha),
                 Some(Rectangle::new((sx, sy).into(), (w, h).into()).to_f64()),
                 Some((w, target_h).into()),
                 Kind::Unspecified,
@@ -256,7 +281,7 @@ impl State {
         let full = width + 2 * PAD;
         let top = HEIGHT + PAD;
         slice(-PAD, -top, 0, 0, full, top, top)?;
-        if floating {
+        if style.floating {
             // Only stretch a single scanline down the sides; the content is never copied.
             slice(-PAD, 0, 0, top, PAD, 1, area.size.h)?;
             slice(width, 0, width + PAD, top, PAD, 1, area.size.h)?;

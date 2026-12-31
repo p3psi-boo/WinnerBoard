@@ -221,18 +221,17 @@ impl Remote {
             return None;
         }
         let location = space.output_geometry(output)?.loc.to_f64() + local;
-        let (window, origin) = space.element_under(location)?;
+        let (window, origin) = crate::animation::window_under(space, location)?;
         if !space.outputs_for_element(window).contains(output)
             || !application(window.toplevel()?.wl_surface())
         {
             return None;
         }
-        let (surface, offset) =
-            window.surface_under(location - origin.to_f64(), WindowSurfaceType::ALL)?;
+        let (surface, offset) = window.surface_under(location - origin, WindowSurfaceType::ALL)?;
         application(&surface).then(|| Hit {
             window: window.clone(),
             location,
-            focus: (surface, (origin + offset).to_f64()),
+            focus: (surface, origin + offset.to_f64()),
         })
     }
 

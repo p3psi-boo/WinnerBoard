@@ -126,6 +126,7 @@ impl SessionLockHandler for State {
             self.lock.shell_focus = self.seat.get_keyboard().unwrap().current_focus();
         }
         self.lock.extra.clear();
+        self.transitions.suspend();
         self.lock.owner = Some(confirmation.ext_session_lock().clone());
         self.lock.pending = Some(confirmation);
         self.sync_widget_activity();

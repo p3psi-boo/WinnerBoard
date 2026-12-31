@@ -28,9 +28,8 @@ use winnerboard_core::{
     components::Component, delta,
 };
 use winnerboard_input::{Phase, Sample};
-use winnerboard_motion::Axis;
 
-use crate::{Result, glyphs::Glyphs, profile, scroll::Scroll};
+use crate::{Result, glyphs::Glyphs, motion::Tracks, profile, scroll::Scroll};
 
 const TASK_LIMIT: Duration = Duration::from_millis(500);
 
@@ -53,6 +52,8 @@ enum Gesture {
 struct Commands {
     channel: OnceCell<UnixDatagram>,
     panel: Cell<Option<String>>,
+    shelf: Cell<Option<String>>,
+    overview: Cell<Option<(Command, bool)>>,
 }
 
 pub struct Shell {
@@ -70,8 +71,8 @@ pub struct Shell {
     icons_changed: bool,
     encoder: InputEncoder,
     snapshot: Option<Snapshot>,
-    target: usize,
-    shelf: Axis,
+    tracks: Rc<RefCell<Tracks>>,
+    published_offset: f64,
     pub scroll: Rc<RefCell<Scroll>>,
     last_frame: Instant,
     pub input: InputFrameBuilder,
@@ -147,13 +148,14 @@ impl Shell {
             encoder: InputEncoder::new(),
             snapshot: None,
             gesture: None,
-            target: 0,
-            shelf: Axis::default(),
+            tracks: Rc::default(),
+            published_offset: 0.0,
             scroll: Rc::default(),
             last_frame: Instant::now(),
             input: InputFrameBuilder::new(),
         };
         let scroll = shell.scroll.clone();
+        let tracks = shell.tracks.clone();
         let full_width = f64::from(shell.profile.dynamic_viewport.unwrap()[1][0]);
         let commands = shell.commands.clone();
         shell.with_context(|ctx| {
@@ -167,6 +169,15 @@ impl Shell {
                     Rc::as_ptr(&shell.task_start).cast_mut().cast(),
                 );
             }
+            ctx.globals().set(
+                "__winnerboardMotion",
+                Function::new(
+                    ctx.clone(),
+                    move |node: i32, key: String, from: f64, to: f64, direct: bool| {
+                        tracks.borrow_mut().set(node, &key, from, to, direct);
+                    },
+                )?,
+            )?;
             ctx.globals().set(
                 "__winnerboardList",
                 Function::new(
@@ -200,10 +211,29 @@ impl Shell {
                             return Ok(());
                         };
                         if let Some(channel) = commands.channel.get() {
+                            if matches!(
+                                command.action,
+                                Action::FocusWindow(_)
+                                    | Action::ShelfWindow(_)
+                                    | Action::ShowPage(_)
+                            ) && let Some((targets, true)) = commands.overview.take()
+                            {
+                                channel.send(
+                                    &serde_json::to_vec(&targets).map_err(io::Error::other)?,
+                                )?;
+                            }
                             channel.send(message.as_bytes())?;
                         } else if matches!(command.action, Action::PanelBounds { .. }) {
                             // Layout is state. Never replay user actions from a preview.
                             commands.panel.set(Some(message));
+                        } else if matches!(
+                            command.action,
+                            Action::MotionTargets {
+                                page: Page::Desktop,
+                                ..
+                            }
+                        ) {
+                            commands.shelf.set(Some(message));
                         }
                         Ok(())
                     },
@@ -240,6 +270,9 @@ impl Shell {
         let channel = socket.try_clone()?;
         if let Some(panel) = self.commands.panel.take() {
             channel.send(panel.as_bytes())?;
+        }
+        if let Some(shelf) = self.commands.shelf.take() {
+            channel.send(shelf.as_bytes())?;
         }
         self.commands
             .channel
@@ -298,17 +331,8 @@ impl Shell {
             old.sequence = snapshot.sequence;
             return Ok(false);
         }
-        if snapshot.desktop.settings.reduce_motion {
-            if self.scroll.borrow().animating() {
-                self.scroll.borrow_mut().stop();
-            }
-            self.shelf = Axis::default();
-            self.shelf.position = index as f64;
-        } else if self.target != index {
-            if !self.shelf.is_animating() {
-                self.last_frame = self.last_frame.max(Instant::now());
-            }
-            self.shelf.snap(index as f64);
+        if snapshot.desktop.settings.reduce_motion && self.scroll.borrow().animating() {
+            self.scroll.borrow_mut().stop();
         }
         if self
             .snapshot
@@ -316,9 +340,9 @@ impl Shell {
             .is_some_and(|old| old.desktop.page != snapshot.desktop.page || old.scope != scope)
         {
             self.cancel_gesture();
+            self.commands.overview.take();
             *self.scroll.borrow_mut() = Scroll::default();
         }
-        self.target = index;
         if self
             .snapshot
             .as_ref()
@@ -343,7 +367,14 @@ impl Shell {
         }
         self.with_context(|ctx| {
             let update: Function = ctx.globals().get("__winnerboardUpdate")?;
-            update.call((ctx.json_parse(packet)?,))
+            update.call::<_, ()>((ctx.json_parse(packet)?,))?;
+            if let Some(position) = ctx
+                .globals()
+                .get::<_, Option<Function>>("__winnerboardPosition")?
+            {
+                position.call::<_, ()>((index,))?;
+            }
+            Ok(())
         })?;
         self.snapshot = Some(snapshot);
         Ok(true)
@@ -716,6 +747,7 @@ impl Shell {
     ) -> Result<DamageRect> {
         let mut ids = Vec::new();
         let mut targets = Vec::new();
+        let mut anchors = Vec::new();
         let [sw, sh] = winnerboard_core::PREVIEW_SIZE.map(i64::from);
         let [vw, vh] = size.map(i64::from);
         if let Some(snapshot) = &self.snapshot
@@ -739,6 +771,11 @@ impl Shell {
                 && let Ok(rects) = serde_json::from_str::<Vec<[i64; 7]>>(&json)
                 && rects.len() <= 12
             {
+                let display = snapshot
+                    .session
+                    .displays
+                    .iter()
+                    .find(|d| d.id == snapshot.scope.display);
                 for [id, x, y, width, height, top, bottom] in rects {
                     if !(1..=2 * sw).contains(&width)
                         || !(1..=2 * sh).contains(&height)
@@ -768,10 +805,49 @@ impl Shell {
                         && !ids.contains(&window.identifier)
                     {
                         ids.push(window.identifier.clone());
+                        if let Some(display) = display {
+                            let sx = |v| ((v * i64::from(display.usable[2]) + vw / 2) / vw) as i32;
+                            let sy = |v| ((v * i64::from(display.usable[3]) + vh / 2) / vh) as i32;
+                            anchors.push((
+                                window.id,
+                                [
+                                    sx(cols.start),
+                                    sy(rows.start),
+                                    sx(cols.end) - sx(cols.start),
+                                    sy(rows.end) - sy(rows.start),
+                                ],
+                            ));
+                        }
                         targets.push((x, y, w, h, cols, rows));
                     }
                 }
             }
+            // Publish only settled layouts. Activation may consume a pending
+            // layout immediately, even during momentum scrolling.
+            if let Some(channel) = self.commands.channel.get() {
+                let previous = self.commands.overview.take();
+                let mut pending = previous.as_ref().is_none_or(|(packet, pending)| {
+                    *pending || !matches!(&packet.action, Action::MotionTargets { rects, .. } if *rects == anchors)
+                });
+                let packet = Command {
+                    version: PROTOCOL_VERSION,
+                    scope: snapshot.scope,
+                    action: Action::MotionTargets {
+                        page: Page::Overview,
+                        rects: anchors,
+                    },
+                };
+                if pending
+                    && (previous.is_none()
+                        || (self.gesture.is_none() && self.scroll.borrow().settled()))
+                {
+                    channel.send(&serde_json::to_vec(&packet)?)?;
+                    pending = false;
+                }
+                self.commands.overview.set(Some((packet, pending)));
+            }
+        } else {
+            self.commands.overview.take();
         }
         previews.sync(&ids, qh);
         self.preview_bounds = DamageRect::empty();
@@ -815,21 +891,28 @@ impl Shell {
             .as_ref()
             .and_then(|state| state.desktop.components.iter().find_map(Component::theme));
         let font = theme.map_or("Sans", |t| t.font_family.name());
-        let spring_percent = theme.and_then(|t| t.spring_percent);
-        self.shelf.advance(now - self.last_frame, spring_percent);
+        let spring = theme.map(|t| t.spring());
         self.last_frame = now;
-        self.with_context(|ctx| {
-            let offset = self.scroll.borrow_mut().advance(now, spring_percent);
-            if let Some(handler) = ctx
-                .globals()
-                .get::<_, Option<Function>>("__winnerboardOffset")?
-            {
-                handler.call::<_, ()>((offset,))?;
-            }
-            let position: Function = ctx.globals().get("__winnerboardPosition")?;
-            position.call((self.shelf.position,))
-        })?;
+        let offset = self.scroll.borrow_mut().advance(now, spring);
+        if self.published_offset != offset {
+            self.with_context(|ctx| {
+                if let Some(handler) = ctx
+                    .globals()
+                    .get::<_, Option<Function>>("__winnerboardOffset")?
+                {
+                    handler.call::<_, ()>((offset,))?;
+                }
+                Ok(())
+            })?;
+            self.published_offset = offset;
+        }
         let mut core = self.ops.core_mut().map_err(runtime_error)?;
+        let moving = self.tracks.borrow_mut().draw(
+            &mut core.ui,
+            now,
+            spring.unwrap_or_default(),
+            self.reduce_motion() || self.commands.channel.get().is_none(),
+        );
         let misses = core.glyph_misses();
         core.tick();
         core.draw();
@@ -874,9 +957,6 @@ impl Shell {
             pocket_raster::render_scaled_argb(&core.ui, words, pixels, density);
         }
         self.damage.commit(&core.ui, words, target);
-        Ok((
-            self.shelf.is_animating() || self.scroll.borrow().animating(),
-            damage,
-        ))
+        Ok((moving || self.scroll.borrow().animating(), damage))
     }
 }

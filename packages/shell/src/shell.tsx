@@ -2,7 +2,7 @@ import { For, Match, Show, Switch, createEffect, createMemo, createSignal, untra
 import { Image, Text, View, useViewport } from "@pocketjs/framework/solid/components";
 import {
   accent, activeDisplay, activeWorkspace, attachShell, clock, desktop, displays, focusedWindow, onShellGesture, request, shelfPosition,
-  showPage, theme, widgetEntries, workspaces, type Page,
+  motion, motionRect, showPage, theme, widgetEntries, workspaces, type MotionRect, type Page,
 } from "@winnerboard/sdk";
 import { AppIcon, Icon, TouchButton, touchStyle } from "@winnerboard/ui";
 import { type Area, Controls, Desks, Hub, Launcher, Notifications, PenTools, Settings, WidgetCard, WindowList, appKey, clip, launcherHeight, noticeCount, overviewGrid, showGroup } from "@winnerboard/widgets";
@@ -58,10 +58,10 @@ function deskTasks(): Task[] {
   return [...entries, ...running.values()];
 }
 
-function openTask(task: Task) {
+function openTask(task: Task, rect: MotionRect) {
   if (task.windows.length > 1) showGroup(task.id);
   else if (task.windows.length) request({ shelfWindow: task.windows[0] });
-  else request({ launch: task.id });
+  else request({ launchFrom: { app: task.id, rect } });
 }
 
 function Wallpaper(props: { tasks: Task[]; hubWidth: number }) {
@@ -107,8 +107,9 @@ function Wallpaper(props: { tasks: Task[]; hubWidth: number }) {
         <Show when={shortcuts().length && cards().length < rows()}>
           <View class="absolute left-0 bottom-24 flex-row gap-2" style={{ translateX: Math.round(viewport().w * 0.07) }}>
             <For each={shortcuts()}>
-              {task => (
-                <View focusable onPress={() => openTask(task)}
+              {(task, i) => (
+                <View focusable onPress={() => openTask(task, motionRect(viewport(),
+                  Math.round(viewport().w * 0.07) + i() * 96 + 23, viewport().h - 165, 42, 42))}
                   class={dark() ? "flex-col items-center justify-center gap-1 bg-slate-800 active:bg-slate-700"
                     : "flex-col items-center justify-center gap-1 bg-slate-50 active:bg-teal-100"}
                   style={{ width: 88, height: 76, radius: theme()?.cornerRadius ?? 16 }}>
@@ -153,10 +154,18 @@ function Shelf(props: { tasks: Task[] }) {
   const extras = () => Math.min(3, slots() - tasks().length);
   const [drag, setDrag] = createSignal<{ id: string; target: number }>();
   let pressed: string | undefined;
-  const itemAt = (x: number) => {
-    const start = (viewport().w + left() - right() - (tasks().length + extras()) * 52 + 4) / 2;
-    return Math.floor((x - start + 2) / 52);
-  };
+  const start = () => (viewport().w + left() - right() - (tasks().length + extras()) * 52 + 4) / 2;
+  const itemAt = (x: number) => Math.floor((x - start() + 2) / 52);
+  const iconRect = (i: number) => motionRect(viewport(), start() + i * 52 + 3, viewport().h - 61, 42, 42);
+  let previous = "";
+  createEffect(() => {
+    const rects = tasks().flatMap((task, i) => task.windows.map((id): [number, MotionRect] => [id, iconRect(i)])).slice(0, 96);
+    const key = JSON.stringify(rects);
+    if (previous !== key) {
+      previous = key;
+      untrack(() => request({ motionTargets: { page: "desktop", rects } }));
+    }
+  });
   onShellGesture((kind, x, y) => {
     const pins = desktop()?.settings.pinned ?? [];
     if (kind === "down") {
@@ -201,7 +210,10 @@ function Shelf(props: { tasks: Task[] }) {
                 <Text class="text-sm font-bold text-slate-800">{clip(activeWorkspace()?.name ?? "", 72)}</Text>
                 <Icon name="expand" size={15} />
               </Show>
-              <View class="absolute bottom-1 left-0 rounded-sm bg-teal-700" style={{ width: 9, height: 3, translateX: 13 + shelfPosition() * Math.min(12, (wide() ? 124 : 18) / Math.max(1, workspaces().length - 1)) }} />
+              <View class="absolute bottom-1 left-0 rounded-sm bg-teal-700" style={{ width: 9, height: 3 }}
+                nodeRef={motion(() => ({
+                  translateX: 13 + shelfPosition() * Math.min(12, (wide() ? 124 : 18) / Math.max(1, workspaces().length - 1)),
+                }))} />
             </View>
           </Show>
           <Show when={sharing()}>
@@ -211,16 +223,19 @@ function Shelf(props: { tasks: Task[] }) {
           </Show>
         </View>
         <View class="flex-row items-center gap-1">
-          <For each={tasks()}>
-            {task => (
-              <View focusable onPress={() => openTask(task)}
+          <For each={tasks().map(task => task.id)}>
+            {(id, i) => (
+              <View focusable onPress={() => openTask(tasks()[i()], iconRect(i()))}
                 style={{ radius: theme()?.cornerRadius ?? 24 }}
-                class={drag() && (desktop()?.settings.pinned[drag()!.target] === task.id || drag()!.id === task.id)
+                class={drag() && (desktop()?.settings.pinned[drag()!.target] === id || drag()!.id === id)
                   ? "w-12 h-14 items-center justify-center bg-teal-200"
                   : "w-12 h-14 items-center justify-center hover:bg-slate-200 active:bg-teal-100"}>
-                <AppIcon id={task.id} name={task.name} size={42} />
-                <Show when={task.windows.length}>
-                  <View class={dark() ? "absolute bottom-0 rounded-sm bg-teal-200" : "absolute bottom-0 rounded-sm bg-teal-800"} style={{ height: 4, width: task.windows.some(id => id === focusedWindow()) ? 22 : task.windows.length > 1 ? 12 : 5 }} />
+                <AppIcon id={id} name={tasks()[i()].name} size={42} />
+                <Show when={tasks()[i()].windows.length}>
+                  <View class={dark() ? "absolute bottom-0 rounded-sm bg-teal-200" : "absolute bottom-0 rounded-sm bg-teal-800"}
+                    style={{ height: 4 }} nodeRef={motion(() => ({
+                      width: tasks()[i()].windows.some(id => id === focusedWindow()) ? 22 : tasks()[i()].windows.length > 1 ? 12 : 5,
+                    }), { from: { width: 5 } })} />
                 </Show>
               </View>
             )}
@@ -373,7 +388,9 @@ export function Shell(props: { slots?: ShellSlots } = {}) {
               <Show when={!p().pinned}>
                 <View class="absolute left-0 top-0 w-full h-full" focusable onPress={() => showPage("desktop")} />
               </Show>
-              <View class={desktop()?.settings.dark
+              <View nodeRef={motion(() => ({ opacity: 1 }), {
+                  from: { opacity: p().pinned || (p().name === "overview" && desktop()?.previews) ? 1 : 0.45 },
+                })} class={desktop()?.settings.dark
                 ? "absolute left-0 top-0 flex-col bg-slate-900 px-4 py-3 shadow-lg"
                 : desktop()?.settings.highContrast
                 ? "absolute left-0 top-0 flex-col bg-white px-4 py-3 border-2 border-slate-950"

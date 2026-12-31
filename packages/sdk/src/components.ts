@@ -64,7 +64,7 @@ export function validateComponent(value: unknown): asserts value is ComponentMan
   if (fields(entry, "mount", "columns", "gap") && entry.mount === "layout" &&
       integer(entry.columns, 1, 6) && integer(entry.gap, 0, 24)) return;
   if (fields(entry, "mount", "accent", "dark", "largeText", "reduceMotion", "highContrast", "fontFamily",
-      "symbolicIcons", "cornerRadius", "touchSize", "springPercent") && entry.mount === "theme" &&
+      "symbolicIcons", "cornerRadius", "touchSize", "springPercent", "motionCurve") && entry.mount === "theme" &&
       oneOf(entry.accent, "teal", "indigo", "amber") &&
       typeof entry.dark === "boolean" && typeof entry.largeText === "boolean" &&
       typeof entry.reduceMotion === "boolean" && typeof entry.highContrast === "boolean" &&
@@ -72,7 +72,8 @@ export function validateComponent(value: unknown): asserts value is ComponentMan
       (entry.symbolicIcons === undefined || typeof entry.symbolicIcons === "boolean") &&
       (entry.cornerRadius === undefined || integer(entry.cornerRadius, 0, 24)) &&
       (entry.touchSize === undefined || integer(entry.touchSize, 44, 48)) &&
-      (entry.springPercent === undefined || integer(entry.springPercent, 75, 125))) return;
+      (entry.springPercent === undefined || integer(entry.springPercent, 75, 125)) &&
+      (entry.motionCurve === undefined || entry.motionCurve === "smooth" || entry.motionCurve === "spring")) return;
   throw new TypeError("Invalid component entry");
 }
 

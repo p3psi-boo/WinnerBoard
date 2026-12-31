@@ -1,3 +1,6 @@
+mod scene;
+pub(crate) use scene::clear as clear_scene;
+
 use std::{cell::RefCell, time::Duration};
 
 #[cfg(feature = "tty")]
@@ -17,7 +20,8 @@ use smithay::{
                 render_elements,
                 solid::{SolidColorBuffer, SolidColorRenderElement},
                 surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
-                utils::{CropRenderElement, Relocate, RelocateRenderElement},
+                texture::TextureRenderElement,
+                utils::{CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement},
             },
             gles::{GlesRenderbuffer, GlesRenderer},
             pixman::PixmanRenderer,
@@ -46,6 +50,7 @@ use crate::{
 
 const SIZE: (i32, i32) = (1024, 640);
 const CLEAR: [f32; 4] = [0.89, 0.95, 0.96, 1.0];
+const PREVIEW_CLEAR: [f32; 4] = [241.0 / 255.0, 245.0 / 255.0, 249.0 / 255.0, 1.0];
 
 enum Target {
     Nested(Box<WinitGraphicsBackend<GlesRenderer>>),
@@ -71,7 +76,9 @@ render_elements! {
     WindowElement<R> where R: ImportAll + ImportMem;
     Client=WaylandSurfaceRenderElement<R>,
     Memory=MemoryRenderBufferRenderElement<R>,
-    Frame=RelocateRenderElement<MemoryRenderBufferRenderElement<R>>,
+    Content=RescaleRenderElement<WaylandSurfaceRenderElement<R>>,
+    Still=TextureRenderElement<<R as smithay::backend::renderer::RendererSuper>::TextureId>,
+    Frame=RescaleRenderElement<RelocateRenderElement<MemoryRenderBufferRenderElement<R>>>,
     Solid=SolidColorRenderElement,
 }
 
@@ -173,86 +180,6 @@ fn set_mode(output: &Output, mode: Mode) {
     }
     output.set_preferred(mode);
     output.change_current_state(Some(mode), None, None, Some((0, 0).into()));
-}
-
-fn desk_elements<R: Renderer + ImportAll + ImportMem>(
-    state: &State,
-    space: &Space<smithay::desktop::Window>,
-    output: &Output,
-    renderer: &mut R,
-    viewport: Rectangle<i32, Logical>,
-    offset: Point<i32, Logical>,
-    scene: &mut Vec<WindowElement<R>>,
-) -> Result<(), Error<R::Error>>
-where
-    R::TextureId: Send + Clone + 'static,
-{
-    let scale = output.current_scale().fractional_scale();
-    let full = space
-        .elements()
-        .next_back()
-        .is_some_and(|w| state.wm.is_fullscreen(w));
-    let appearance = state.appearance(crate::occlusion::usable(output).size.w);
-    for window in space.elements().rev() {
-        let mut area = space.element_geometry(window).unwrap();
-        area.loc += offset;
-        let origin = area.loc - window.geometry().loc;
-        let mut bounds = window.bbox_with_popups();
-        bounds.loc += origin;
-        if bounds.overlaps(viewport) {
-            scene.extend(window.render_elements::<WindowElement<R>>(
-                renderer,
-                origin.to_physical_precise_round(scale),
-                scale.into(),
-                1.0,
-            ));
-        }
-        if full {
-            let mut buffers = output
-                .user_data()
-                .get_or_insert(RefCell::<SceneBuffers>::default)
-                .borrow_mut();
-            buffers
-                .fullscreen
-                .update(viewport.size, [0.0, 0.0, 0.0, 1.0]);
-            scene.push(WindowElement::Solid(SolidColorRenderElement::from_buffer(
-                &buffers.fullscreen,
-                area.loc.to_physical_precise_round(scale),
-                scale,
-                1.0,
-                Kind::Unspecified,
-            )));
-            break;
-        }
-        area.size.w = area.size.w.min(viewport.size.w);
-        let frame = Rectangle::new(
-            (area.loc.x - PAD, area.loc.y - HEIGHT - PAD).into(),
-            (area.size.w + 2 * PAD, area.size.h + HEIGHT + 2 * PAD).into(),
-        );
-        if !frame.overlaps(viewport) {
-            continue;
-        }
-        scene.extend(
-            state
-                .window_frame(renderer, window, area, appearance)
-                .map_err(Error::Rendering)?
-                .into_iter()
-                .map(|frame| {
-                    let location = frame
-                        .location(1.0.into())
-                        .to_f64()
-                        .upscale(scale)
-                        .to_i32_round();
-                    WindowElement::Frame(RelocateRenderElement::from_element(
-                        frame,
-                        location,
-                        Relocate::Absolute,
-                    ))
-                }),
-        );
-    }
-
-    Ok(())
 }
 
 fn cursor_elements<R: Renderer + ImportAll + ImportMem>(
@@ -424,6 +351,7 @@ where
         *damage = OutputDamageTracker::from_output(output);
     }
     if state.lock.active() {
+        scene::clear::<R>(output);
         return damage.render_output(
             renderer,
             framebuffer,
@@ -432,18 +360,18 @@ where
             [0.0, 0.0, 0.0, 1.0],
         );
     }
+    scene::begin::<R>(state, output, desk);
     let scene = if let Some(space) = state.wm.desk_space(desk) {
         let mut scene = cursor_elements(state, desk, output, renderer)?;
         overlay_elements(state, desk, output, renderer, &mut scene)?;
-        desk_elements(
-            state,
+        let page = DeskView {
+            id: desk,
             space,
-            output,
-            renderer,
-            Rectangle::from_size(crate::outputs::logical_size(output)),
-            Point::default(),
-            &mut scene,
-        )?;
+            viewport: Rectangle::from_size(crate::outputs::logical_size(output)),
+            offset: Point::default(),
+            clips: Vec::new(),
+        };
+        scene::draw(state, output, renderer, &page, &mut scene)?;
         scene
     } else {
         Vec::new()
@@ -463,6 +391,7 @@ where
 {
     let scale = state.output.current_scale().fractional_scale();
     if state.lock.active() {
+        scene::clear::<R>(&state.output);
         let elements: Vec<WaylandSurfaceRenderElement<R>> = state
             .lock
             .surface()
@@ -486,6 +415,7 @@ where
         );
     }
     let desk = state.wm.active_id();
+    scene::begin::<R>(state, &state.output, desk);
     let mut system = cursor_elements(state, desk, &state.output, renderer)?;
     if let Some(consent) = &state.consent {
         system.push(WindowElement::Memory(
@@ -548,24 +478,22 @@ where
         if page.id == desk && state.wm.slide.overview_reveal().is_none() {
             overlay_elements(state, desk, &state.output, renderer, &mut scene)?;
         }
-        desk_elements(
-            state,
-            page.space,
-            &state.output,
-            renderer,
-            page.viewport,
-            page.offset,
-            &mut scene,
-        )?;
-        pages.push((scene, page.clips));
+        let over_shelf = scene::draw(state, &state.output, renderer, &page, &mut scene)?;
+        pages.push((scene, page.clips, over_shelf));
     }
-    for (scene, clips) in &pages {
-        for clip in clips {
-            let rect = Rectangle::from_extremities(
-                clip.loc.to_physical_precise_round(scale),
-                (clip.loc + clip.size).to_physical_precise_round(scale),
-            );
-            for element in scene {
+    for (scene, clips, over_shelf) in &pages {
+        let usable = state.usable_area();
+        for (i, element) in scene.iter().enumerate() {
+            let clips = if over_shelf.iter().any(|range| range.contains(&i)) {
+                std::slice::from_ref(&usable)
+            } else {
+                clips.as_slice()
+            };
+            for clip in clips {
+                let rect = Rectangle::from_extremities(
+                    clip.loc.to_physical_precise_round(scale),
+                    (clip.loc + clip.size).to_physical_precise_round(scale),
+                );
                 if let Some(window) = CropRenderElement::from_element(element, scale, rect) {
                     elements.push(PanelElement::Window(window));
                 }
@@ -792,7 +720,10 @@ impl State {
         let active = self.wm.active_id();
         let usable = self.usable_area();
         let work = self.wm.work_area();
-        let main = reveal.map_or_else(Point::default, |y| (0, y.clamp(0, work.h) - work.h).into());
+        let shared = self.transition_to_overview();
+        let main = reveal
+            .filter(|_| !shared)
+            .map_or_else(Point::default, |y| (0, y.clamp(0, work.h) - work.h).into());
         std::iter::once((active, main))
             .chain(
                 slide
@@ -800,7 +731,12 @@ impl State {
                     .filter(move |(id, _)| reveal.is_none() && !self.extra.has_desk(*id)),
             )
             .filter_map(move |(id, offset)| {
-                if !self.windows_visible() && self.panel_clip.is_none() && reveal.is_none() {
+                if !self.windows_visible()
+                    && self.panel_clip.is_none()
+                    && reveal.is_none()
+                    && !shared
+                    && !self.transitions.home
+                {
                     return None;
                 }
                 let space = self.wm.desk_space(id)?;
@@ -899,13 +835,7 @@ impl State {
             Transform::Normal
         };
         OutputDamageTracker::new((w, h), scale, transform)
-            .render_output(
-                renderer,
-                &mut framebuffer,
-                0,
-                &elements,
-                [241.0 / 255.0, 245.0 / 255.0, 249.0 / 255.0, 1.0],
-            )
+            .render_output(renderer, &mut framebuffer, 0, &elements, PREVIEW_CLEAR)
             .ok()?;
         renderer
             .copy_framebuffer(
@@ -1028,6 +958,12 @@ impl State {
         }
         let moving = self.wm.slide.paging() || self.wm.slide.overview_reveal().is_some();
         for page in self.visible_desks() {
+            if (self.transition_to_overview() || self.transitions.home)
+                && !moving
+                && !crate::animation::moving(&self.output)
+            {
+                continue;
+            }
             for (index, window) in page.space.elements().rev().enumerate() {
                 if !moving || {
                     let mut bounds = page.space.element_bbox(window).unwrap();

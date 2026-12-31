@@ -446,6 +446,14 @@ pub enum Action {
         radius: i32,
     },
     Launch(String),
+    LaunchFrom {
+        app: String,
+        rect: [i32; 4],
+    },
+    MotionTargets {
+        page: Page,
+        rects: Vec<(WindowId, [i32; 4])>,
+    },
     BrowseApps {
         query: String,
         index: usize,

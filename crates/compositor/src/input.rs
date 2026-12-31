@@ -192,13 +192,13 @@ impl State {
         ))
     }
 
-    fn window_at(&self, point: Point<f64, Logical>) -> Option<(&Window, Point<i32, Logical>)> {
+    fn window_at(&self, point: Point<f64, Logical>) -> Option<(&Window, Point<f64, Logical>)> {
         if self.consent.is_some() || !self.windows_visible() || self.over_keyboard(point) {
             return None;
         }
         let desk = self.local_desk(point)?;
         let local = point - desk.origin.to_f64();
-        let (window, origin) = desk.space.element_under(local)?;
+        let (window, origin) = crate::animation::window_under(desk.space, local)?;
         let front = desk.space.elements().next_back()?;
         if self.wm.is_fullscreen(front) {
             if window != front {
@@ -207,7 +207,7 @@ impl State {
         } else if !Rectangle::from_size(desk.area).to_f64().contains(local) {
             return None;
         }
-        Some((window, desk.origin + origin))
+        Some((window, desk.origin.to_f64() + origin))
     }
 
     pub(crate) fn hit(
@@ -230,8 +230,7 @@ impl State {
             return None;
         }
         let (surface, offset, origin) = if let Some((window, origin)) = self.window_at(point) {
-            let (surface, offset) =
-                window.surface_under(point - origin.to_f64(), WindowSurfaceType::ALL)?;
+            let (surface, offset) = window.surface_under(point - origin, WindowSurfaceType::ALL)?;
             (surface, offset, origin)
         } else {
             if !self.usable_area().to_f64().contains(point) {
@@ -249,9 +248,9 @@ impl State {
             let origin = layers.layer_geometry(layer)?.loc;
             let (surface, offset) =
                 layer.surface_under(point - origin.to_f64(), WindowSurfaceType::ALL)?;
-            (surface, offset, origin)
+            (surface, offset, origin.to_f64())
         };
-        Some((surface, (origin + offset).to_f64()))
+        Some((surface, origin + offset.to_f64()))
     }
 
     pub(crate) fn focus_at(&mut self, location: Point<f64, Logical>) {
@@ -494,15 +493,16 @@ impl State {
                 let step = f64::from(step);
                 let next = self.wm.slide.destination(first, last, step, now);
                 if axis != vertical
-                    || next == first
-                    || !self.scroll_strip(next)
+                    || (next != first && !self.scroll_strip(next))
                     || self.reduce_motion()
                 {
                     self.restore_slide();
                 } else {
-                    self.wm
-                        .slide
-                        .start(distance + (next as f64 - first as f64) * step, vertical);
+                    self.wm.slide.release(
+                        now,
+                        distance + (next as f64 - first as f64) * step,
+                        step,
+                    );
                     self.redraw = true;
                 }
             }
@@ -1355,7 +1355,7 @@ impl State {
             {
                 self.prepare_frame(event.time_msec());
                 if self.system_swipe(event.fingers()) {
-                    self.wm.slide.grab(Duration::from_micros(event.time()));
+                    self.grab_slide(Duration::from_micros(event.time()));
                     self.input.holding_slide = true;
                 } else {
                     let pointer = self.seat.get_pointer().unwrap();
@@ -1386,7 +1386,7 @@ impl State {
                     && self.system_swipe(event.fingers()) =>
             {
                 self.prepare_frame(event.time_msec());
-                self.wm.slide.grab(Duration::from_micros(event.time()));
+                self.grab_slide(Duration::from_micros(event.time()));
                 self.input.swipe = Some(Swipe {
                     fingers: event.fingers(),
                     delta: Point::default(),
@@ -1521,7 +1521,7 @@ impl State {
                         None
                     } else if local.y >= f64::from(usable.size.h - width) {
                         self.prepare_frame(event.time_msec());
-                        self.wm.slide.grab(time);
+                        self.grab_slide(time);
                         Some(Edge::Bottom)
                     } else if local.y < f64::from(width) {
                         Some(Edge::Top)

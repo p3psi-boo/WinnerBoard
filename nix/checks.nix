@@ -60,6 +60,8 @@
           done
         }
         step() {
+          # The one-shot captures must measure settled windows, not the fade.
+          case "$1" in window|restored) sleep 1 ;; esac
           touch "$1.start"
           await test -e "$1.done"
         }

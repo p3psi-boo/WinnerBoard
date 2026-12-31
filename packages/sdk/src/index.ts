@@ -1,7 +1,7 @@
-import { createEffect, createSignal, onCleanup } from "solid-js";
+import { createEffect, createRenderEffect, createSignal, onCleanup } from "solid-js";
 import {
   PROTOCOL_VERSION, type Action, type Command, type ContextMenu, type Display, type Gesture,
-  type Layout, type Page, type PenSample, type Snapshot, type WidgetEntry, type Window, type WindowPreview, type Workspace,
+  type Layout, type MotionRect, type Page, type PenSample, type Snapshot, type WidgetEntry, type Window, type WindowPreview, type Workspace,
 } from "./protocol";
 
 export * from "./protocol";
@@ -25,6 +25,32 @@ declare global {
   var __winnerboardPreviews: (() => string) | undefined;
   var __winnerboardList: (top: number, height: number, max: number, target: number, left: number, width: number) => void;
   var __winnerboardOffset: (offset: number) => void;
+  var __winnerboardMotion: ((node: number, key: keyof MotionStyle | "", from: number, to: number, direct: boolean) => void) | undefined;
+}
+
+const motionKeys = ["translateX", "translateY", "width", "height", "scale", "scaleX", "scaleY", "opacity", "radius"] as const;
+export type MotionStyle = Partial<Record<typeof motionKeys[number], number>>;
+
+/** Bind to nodeRef. Only target changes cross into Rust; direct() lets a gesture take over. */
+export function motion(target: () => MotionStyle, options: { from?: MotionStyle; direct?: () => boolean } = {}) {
+  return (node: { id: number }) => {
+    const set = globalThis.__winnerboardMotion;
+    if (!set) return;
+    const previous: MotionStyle = {};
+    let direct = false;
+    createRenderEffect(() => {
+      const values = target();
+      const immediate = options.direct?.() ?? false;
+      for (const key of motionKeys) {
+        const to = values[key];
+        if (to == null || (previous[key] === to && direct === immediate)) continue;
+        set(node.id, key, previous[key] ?? options.from?.[key] ?? to, to, immediate);
+        previous[key] = to;
+      }
+      direct = immediate;
+    });
+    onCleanup(() => set(node.id, "", 0, 0, true));
+  };
 }
 
 const [snapshot, setSnapshot] = createSignal<Snapshot>();
@@ -245,6 +271,16 @@ export function request(action: Action) {
   if (state) {
     globalThis.__winnerboardCommand(JSON.stringify({ version: state.version, scope: state.scope, action } satisfies Command));
   }
+}
+
+/** Convert a slot's viewport coordinates to the active output's usable logical space. */
+export function motionRect(viewport: { w: number; h: number }, x: number, y: number, w: number, h: number): MotionRect {
+  const usable = activeDisplay()?.usable;
+  const sx = (usable?.[2] ?? viewport.w) / viewport.w;
+  const sy = (usable?.[3] ?? viewport.h) / viewport.h;
+  const left = Math.round(x * sx);
+  const top = Math.round(y * sy);
+  return [left, top, Math.round((x + w) * sx) - left, Math.round((y + h) * sy) - top];
 }
 
 export function activateWorkspace(workspace: Workspace) {

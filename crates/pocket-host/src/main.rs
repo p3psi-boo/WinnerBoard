@@ -1,6 +1,7 @@
 mod glyphs;
 mod icons;
 mod ime;
+mod motion;
 mod previews;
 mod scroll;
 mod shell;

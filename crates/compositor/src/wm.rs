@@ -91,6 +91,9 @@ impl Placement {
 
 #[derive(Clone)]
 pub struct Placement {
+    pub(crate) entry: Cell<Option<crate::animation::Entry>>,
+    pub(crate) visible: Cell<Option<Rectangle<i32, Logical>>>,
+    pub(crate) direct: Cell<bool>,
     mode: Cell<Mode>,
     pub id: WindowId,
     // Store the frame corner so decoration changes preserve the outer position.
@@ -764,6 +767,7 @@ impl WindowManager {
         let origin = Self::constrain(area, origin, size);
         placement.resize.set(None);
         placement.floating_origin.set(origin - area.loc);
+        placement.direct.set(true);
         placement.origin.set(origin);
         self.changed = true;
         self.states[index]
@@ -895,6 +899,7 @@ impl WindowManager {
         let previous_size = placement.floating_size.get();
         let mut origin = placement.floating_origin.get() + area.loc;
         if let Some(resize) = placement.resize.get() {
+            placement.direct.set(true);
             let target = placement.floating_size.get().unwrap();
             if resize.left {
                 origin.x += target.w - size.w;
@@ -1569,18 +1574,34 @@ impl State {
 
     pub fn focus_window(&mut self, id: WindowId) {
         if let Some((index, window)) = self.wm.locate(id) {
-            if self.extra.physical_desk(self.wm.desks[index].0) {
+            let physical = self.extra.physical_desk(self.wm.desks[index].0);
+            let preview = self
+                .transitions
+                .overview(id)
+                .filter(|_| !physical && self.transition_to_overview());
+            let from_home = !physical && self.desktop.page == Page::Home;
+            if physical {
                 self.show_page(Page::Desktop);
             } else if self.extra.has_desk(self.wm.desks[index].0) {
                 return;
             } else {
                 self.activate(index);
             }
-            if let Some(pos) = self.wm.states[index]
+            let placement = window.user_data().get::<Placement>().unwrap();
+            let minimized = self.wm.states[index]
                 .minimized
                 .iter()
-                .position(|w| w == &window)
-            {
+                .position(|w| w == &window);
+            if let Some(rect) = preview {
+                placement
+                    .entry
+                    .set(Some(crate::animation::Entry::Preview(rect)));
+            } else if from_home || minimized.is_some() {
+                placement.entry.set(Some(crate::animation::Entry::Open(
+                    self.transitions.shelf(id),
+                )));
+            }
+            if let Some(pos) = minimized {
                 self.wm.states[index].minimized.remove(pos);
                 let origin = self.wm.origin(&window);
                 self.wm.states[index]
@@ -1890,26 +1911,30 @@ impl State {
         if self.extra.has_desk(self.wm.desks[index].0) {
             return;
         }
+        let overview = self.desktop.page == Page::Overview;
         self.show_page(Page::Desktop);
         if index == self.wm.active {
             return;
         }
         self.cancel_touches();
+        let slide = if self.reduce_motion() || overview {
+            Slide::default()
+        } else {
+            self.wm.slide.switch(
+                self.wm.active_id(),
+                self.wm.desks[index].0,
+                index > self.wm.active,
+                self.desktop.settings.vertical,
+                self.usable_area().size,
+            )
+        };
         self.leave_primary();
-        let old = self.wm.active;
         self.wm.space_mut().unmap_output(&self.output);
         self.wm.space_mut().refresh();
         self.wm.active = index;
         self.wm.space_mut().map_output(&self.output, (0, 0));
         self.save_settings();
-        if !self.reduce_motion() && self.wm.space().elements().len() != 0 {
-            self.wm.slide.start(
-                if index > old { 80.0 } else { -80.0 },
-                self.desktop.settings.vertical,
-            );
-        } else {
-            self.wm.slide = Slide::default();
-        }
+        self.wm.slide = slide;
         let top = self.wm.space().elements().next_back().cloned();
         self.focus(top);
     }
@@ -1931,10 +1956,11 @@ impl State {
             let initial = states.data_map.get_or_insert(InitialMode::default);
             (initial.mode.take(), initial.saved.take())
         });
-        let saved = self.window_app(&surface).and_then(|app| {
+        let app = self.window_app(&surface);
+        let saved = app.as_ref().and_then(|app| {
             self.restore_windows
                 .iter()
-                .position(|saved| saved.app == app)
+                .position(|saved| &saved.app == app)
                 .map(|pos| self.restore_windows.remove(pos))
         });
         let saved = named.or(saved);
@@ -1964,6 +1990,11 @@ impl State {
             size = saved.size.map(|[w, h]| (w, h).into());
         }
         window.user_data().insert_if_missing(|| Placement {
+            entry: Cell::new(saved.is_none().then(|| {
+                crate::animation::Entry::Open(self.transitions.take_launch(app.as_deref()))
+            })),
+            visible: Cell::new(None),
+            direct: Cell::new(false),
             id: WindowId(self.wm.next_window),
             mode: Cell::new(mode),
             floating_origin: Cell::new(origin),

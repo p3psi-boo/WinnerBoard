@@ -55,6 +55,12 @@ impl Interaction {
     pub(crate) fn pressed(&self) -> Option<&Hit> {
         self.press.as_ref().map(|press| &press.hit)
     }
+
+    pub(crate) fn holding(&self, window: &smithay::desktop::Window) -> bool {
+        self.press
+            .as_ref()
+            .is_some_and(|press| !press.dragging && press.hit.window == *window)
+    }
 }
 
 pub(crate) fn within_slop(delta: Point<f64, Logical>) -> bool {
@@ -80,12 +86,22 @@ impl State {
             return;
         }
         self.focus(Some(hit.window.clone()));
-        let Some(original) = self
+        let Some(mut original) = self
             .window_desk(&hit.window)
             .and_then(|desk| desk.space.element_geometry(&hit.window))
         else {
             return;
         };
+        if let Some(visible) = hit
+            .window
+            .user_data()
+            .get::<Placement>()
+            .unwrap()
+            .visible
+            .get()
+        {
+            original = visible;
+        }
         if time.is_none() || hit.part != Part::Caption {
             self.frame_input.click = None;
         }

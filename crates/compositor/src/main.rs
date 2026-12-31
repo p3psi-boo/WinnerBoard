@@ -130,6 +130,7 @@ struct State {
     capture: capture::Capture,
     desktop: winnerboard_core::Desktop,
     catalog: Vec<winnerboard_core::App>,
+    transitions: animation::Transitions,
     panel_clip: Option<Vec<Rectangle<i32, Logical>>>,
     home: bool,
     writer: Option<winnerboard_session::persistence::Writer>,
@@ -492,6 +493,7 @@ fn main() -> Result<()> {
         },
         component_dir,
         panel_clip: None,
+        transitions: animation::Transitions::default(),
         home: false,
         writer: None,
         service: None,
@@ -678,6 +680,7 @@ fn main() -> Result<()> {
         };
         for deadline in [
             state.extra.deadline(),
+            state.transitions.overview_deadline,
             state.frame_menu_deadline(),
             state
                 .remote
@@ -791,6 +794,7 @@ fn main() -> Result<()> {
                 events.handle().remove(host.commands);
                 events.handle().remove(host.process);
             }
+            state.transitions = animation::Transitions::default();
             state.show_page(winnerboard_core::Page::Desktop);
             if recover && bundle.is_some() {
                 start_services(&mut state, &events, desktop::ServiceStart::Reconnect);
@@ -818,6 +822,14 @@ fn main() -> Result<()> {
             state.redraw = true;
         }
         let now = Instant::now();
+        if state
+            .transitions
+            .overview_deadline
+            .take_if(|deadline| now >= *deadline)
+            .is_some()
+        {
+            primary_pending = true;
+        }
         if std::mem::take(&mut state.redraw) {
             primary_pending = true;
             state.extra.request_frames(!state.lock.active());
@@ -829,11 +841,12 @@ fn main() -> Result<()> {
             .is_some_and(|deadline| now >= deadline);
         if primary_due {
             state.metrics.begin(now, frame_interval);
+            if state.wm.slide.is_animating() && state.reduce_motion() {
+                state.wm.reset_slide();
+            }
             state.wm.advance(
                 now,
-                state
-                    .theme(state.usable_area().size.w)
-                    .and_then(|t| t.spring_percent),
+                state.theme(state.usable_area().size.w).map(|t| t.spring()),
             );
         }
         if primary_due || extra_due {
@@ -845,7 +858,12 @@ fn main() -> Result<()> {
             state.frame(now - start);
             state.metrics.end(Instant::now());
             next_frame = now + frame_interval;
-            primary_pending = state.wm.slide.is_animating();
+            primary_pending = state.wm.slide.is_animating()
+                || animation::moving(&state.output)
+                || state
+                    .extra
+                    .outputs()
+                    .any(|(output, id)| state.extra.physical_desk(id) && animation::moving(output));
         }
         if extra_due {
             state.draw_extra(now, now - start, refresh_limit)?;

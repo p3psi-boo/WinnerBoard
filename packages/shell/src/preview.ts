@@ -1,5 +1,6 @@
 import "./main";
 import { createRoot } from "solid-js";
+import { jump, spring } from "@pocketjs/framework/animation";
 import { useViewport } from "@pocketjs/framework/solid/components";
 import { COMPONENT_SDK_VERSION, PROTOCOL_VERSION, listOffset, type Action, type Desktop } from "@winnerboard/sdk";
 
@@ -51,6 +52,11 @@ function publish() {
   });
 }
 
+globalThis.__winnerboardMotion = (node, key, from, to, direct) => {
+  if (!key) return;
+  if (direct || desktop.settings.reduceMotion || from === to) jump(node, key, to);
+  else spring(node, key, to);
+};
 globalThis.__winnerboardList = (_, __, max, target) => {
   globalThis.__winnerboardOffset(Math.min(max, target < 0 ? listOffset() : target));
 };
@@ -65,7 +71,7 @@ globalThis.__winnerboardCommand = command => {
   else if ("pinHub" in action) {
     desktop = { ...desktop, hubWidth: action.pinHub && desktop.canPinHub ? 360 : 0, settings: { ...desktop.settings, ...action } };
   } else if ("showPage" in action) desktop = { ...desktop, page: action.showPage };
-  else if ("launch" in action) desktop = { ...desktop, page: "desktop" };
+  else if ("launch" in action || "launchFrom" in action) desktop = { ...desktop, page: "desktop" };
   else if ("dismiss" in action) desktop = { ...desktop, notifications: desktop.notifications.filter(n => n.id !== action.dismiss) };
   else if ("setVolume" in action) desktop = { ...desktop, volume: action.setVolume };
   else if ("setMuted" in action) desktop = { ...desktop, muted: action.setMuted };

@@ -214,12 +214,16 @@ impl State {
     }
 
     pub fn reduce_motion(&self) -> bool {
+        self.reduce_motion_at(self.usable_area().size.w)
+    }
+
+    pub(crate) fn reduce_motion_at(&self, width: i32) -> bool {
         self.desktop.settings.reduce_motion
             || self.desktop.constrained
             || self.desktop.system.power_saver == Some(true)
             || self.desktop.settings.device_mode == DeviceMode::Paper
             || self
-                .components(self.usable_area().size.w)
+                .components(width)
                 .filter_map(Component::theme)
                 .any(|t| t.reduce_motion)
     }
@@ -809,6 +813,7 @@ impl State {
             return;
         }
         self.decide(false);
+        self.change_scene(page);
         self.cancel_touches();
         self.wm.reset_slide();
         if self.desktop.page == Page::Overview {
@@ -1095,10 +1100,16 @@ impl State {
             Action::CloseWindow(id) => self.close_window(id),
             Action::MoveWindow { window, workspace } => self.move_window(window, workspace),
             Action::SetLayout { workspace, layout } => self.set_layout(workspace, layout),
-            Action::Launch(id)
-                if self.desktop.can_launch && self.desktop.apps.iter().any(|app| app.id == id) =>
+            Action::MotionTargets { page, rects } => self.motion_targets(page, rects),
+            Action::Launch(ref id) | Action::LaunchFrom { app: ref id, .. }
+                if self.desktop.can_launch && self.desktop.apps.iter().any(|app| &app.id == id) =>
             {
-                self.request(Request::Launch(id))
+                if let Action::LaunchFrom { rect, .. } = action
+                    && let Some(rect) = self.motion_rect(rect)
+                {
+                    self.transitions.launch(id.clone(), rect);
+                }
+                self.request(Request::Launch(id.clone()))
             }
             Action::RefreshHub if self.desktop.hub_available && self.hub_visible() => {
                 self.request(Request::RefreshHub)

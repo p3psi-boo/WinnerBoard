@@ -133,8 +133,13 @@ pub struct Extra {
 
 impl Extra {
     pub fn request_frames(&mut self, visible: bool) {
-        for target in self.heads.iter_mut().filter_map(|h| h.target.as_mut()) {
-            target.pending = visible;
+        for head in &mut self.heads {
+            if let Some(target) = &mut head.target {
+                target.pending = visible;
+                if !visible {
+                    crate::display::clear_scene::<PixmanRenderer>(&head.output);
+                }
+            }
         }
     }
 
@@ -615,6 +620,7 @@ impl State {
                     }
                 }
                 self.virtual_frame(&output, &result.states, result.damage.is_some(), time);
+                target.pending = crate::animation::moving(&output);
                 drop(buffer);
                 self.extra.heads[index].target = Some(target);
             }

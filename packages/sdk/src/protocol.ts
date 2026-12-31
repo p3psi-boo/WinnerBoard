@@ -63,6 +63,7 @@ export type ComponentEntry =
       readonly cornerRadius?: number;
       readonly touchSize?: 44 | 45 | 46 | 47 | 48;
       readonly springPercent?: number;
+      readonly motionCurve?: "smooth" | "spring";
     }
   | {
       readonly mount: "widget";
@@ -213,6 +214,8 @@ export interface Command<A = Action> {
   readonly action: A;
 }
 
+export type MotionRect = [x: number, y: number, width: number, height: number];
+
 export type Action =
   | { setDeviceMode: Desktop["settings"]["deviceMode"] }
   | { useComponents: boolean }
@@ -241,6 +244,8 @@ export type Action =
   | { setLayout: { workspace: number; layout: Layout } }
   | { showPage: Page }
   | { launch: string }
+  | { launchFrom: { app: string; rect: MotionRect } }
+  | { motionTargets: { page: "desktop" | "overview"; rects: [number, MotionRect][] } }
   | { search: string }
   | { browseApps: { query: string; index: number } }
   | { compose: number }
