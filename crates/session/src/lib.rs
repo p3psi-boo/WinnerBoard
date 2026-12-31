@@ -12,17 +12,23 @@ pub struct SavedDesktop {
     pub layouts: Vec<Layout>,
     #[serde(default)]
     pub desks: Vec<(WorkspaceId, String)>,
+    #[serde(flatten)]
+    pub recovery: Recovery,
+    #[serde(default)]
+    pub outputs: Vec<SavedOutput>,
+    #[serde(default, alias = "pointerProfiles")]
+    pub pointer_profiles: std::collections::BTreeMap<String, winnerboard_core::PointerOptions>,
+    pub settings: Settings,
+}
+
+#[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recovery {
     #[serde(default)]
     pub windows: Vec<SavedWindow>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sessions: Vec<(String, String, SavedWindow)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub columns: Vec<(WorkspaceId, u16)>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub outputs: Vec<SavedOutput>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub pointer_profiles: std::collections::BTreeMap<String, winnerboard_core::PointerOptions>,
-    pub settings: Settings,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,7 +71,7 @@ pub enum Request {
     Revoke(winnerboard_core::ServiceAccess),
     SearchContacts(String),
     Compose(u32),
-    Launch(String),
+    Launch { id: String, pen_only: bool },
     Dismiss(u32),
     NotificationAction { id: u32, key: String },
     SearchDocuments(String),

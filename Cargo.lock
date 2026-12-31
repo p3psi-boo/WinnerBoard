@@ -6757,6 +6757,7 @@ dependencies = [
  "wayland-protocols",
  "winnerboard-graphics",
  "winnerboard-input",
+ "winnerboard-session",
 ]
 
 [[package]]

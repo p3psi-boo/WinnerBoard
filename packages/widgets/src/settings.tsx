@@ -439,8 +439,7 @@ function settingsMenu(display?: number) {
         if (state.canLock) rows.push({ title: "Auto-lock", value: s.autoLockMinutes ? s.autoLockMinutes + " min" : "Off",
           step: d => request({ autoLockMinutes: cycle([0, 1, 2, 5, 10, 15, 30, 60, 120], s.autoLockMinutes, d) }) });
         if (state.apps.length) rows.push({
-          title: "Restore apps on login", value: "Windows, not unsaved work",
-          checked: s.restoreSession, run: () => request({ restoreSession: !s.restoreSession }),
+          title: "Restore apps on login", value: s.restoreSession ? "On" : "Off",
         });
         const access: [ServiceAccess | "clipboardService", string, boolean][] = [
           ["system", "System controls", state.canControlSystem],

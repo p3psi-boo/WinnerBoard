@@ -107,7 +107,9 @@ impl RdpsndServerHandler for Playback {
                     if writes.is_closed() || sender.is_closed() {
                         return;
                     }
-                    let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else {
+                    let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
+                        .filter(|dir| std::path::Path::new(dir).is_absolute())
+                    else {
                         return;
                     };
                     let mut command = Command::new("parec");

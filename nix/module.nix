@@ -7,6 +7,7 @@ self:
 }:
 let
   cfg = config.programs.winnerboard;
+  json = pkgs.formats.json { };
   inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) native shell;
   rdp = cfg.rdp;
   renderNode = lib.types.strMatching "/dev/dri/renderD[0-9]+";
@@ -79,6 +80,31 @@ in
 {
   options.programs.winnerboard = {
     enable = lib.mkEnableOption "WinnerBoard";
+    desktop = lib.mkOption {
+      type = lib.types.attrsOf json.type;
+      default = { };
+      example = {
+        settings = {
+          dark = true;
+          restoreSession = true;
+        };
+        desks = [
+          [
+            1
+            "Work"
+          ]
+          [
+            2
+            "Home"
+          ]
+        ];
+        layouts = [
+          "tiled"
+          "floating"
+        ];
+      };
+      description = "Read-only XDG desktop defaults. User configuration takes precedence.";
+    };
     shellBundle = lib.mkOption {
       type = localPath;
       default = null;
@@ -256,6 +282,19 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
+        assertion =
+          !(cfg.desktop ? settings)
+          || (
+            builtins.isAttrs cfg.desktop.settings
+            && lib.all (key: !(builtins.hasAttr key cfg.desktop.settings)) [
+              "note"
+              "tasks"
+              "recent"
+            ]
+          );
+        message = "programs.winnerboard.desktop.settings must not include notes, tasks or recent apps.";
+      }
+      {
         assertion = rdp.avc || rdp.encoder == "auto";
         message = "programs.winnerboard.rdp.encoder requires AVC when not auto.";
       }
@@ -302,6 +341,9 @@ in
         message = "programs.winnerboard.agentSocket and a non-empty agentPermissions list must be set together.";
       }
     ];
+    environment.etc."xdg/winnerboard/desktop.json" = lib.mkIf (cfg.desktop != { }) {
+      source = json.generate "winnerboard-desktop.json" cfg.desktop;
+    };
     environment.systemPackages = [ session ];
     services.displayManager.sessionPackages = [ session ];
     security.pam.services.swaylock = { };

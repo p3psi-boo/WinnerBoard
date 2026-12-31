@@ -11,11 +11,14 @@ use rustix::{
 use serde::Deserialize;
 use std::{
     collections::{BTreeSet, HashMap},
-    fs::File,
+    fs::{DirBuilder, File},
     io::{self, Read, Write},
     os::{
         fd::OwnedFd,
-        unix::{fs::MetadataExt, net::UnixDatagram},
+        unix::{
+            fs::{DirBuilderExt, MetadataExt},
+            net::UnixDatagram,
+        },
     },
     path::{Path, PathBuf},
     sync::{
@@ -592,6 +595,7 @@ fn fetch(source: &str) -> Option<String> {
 
 fn press(
     path: &Path,
+    storage: &Path,
     active: &mut [Installed],
     click: Click,
     network: &SyncSender<(String, Click)>,
@@ -630,7 +634,8 @@ fn press(
             .try_send((package.endpoint.clone().unwrap(), click))
             .map_err(|_| io::ErrorKind::WouldBlock.into());
     }
-    dir.try_lock()?;
+    let storage = private_directory(storage)?;
+    storage.try_lock()?;
     let minute = SystemTime::UNIX_EPOCH
         .elapsed()
         .unwrap_or_default()
@@ -638,7 +643,7 @@ fn press(
         / 60;
     let mut visible = active[index].visible.clone();
     let next = package.evaluate(
-        &dir,
+        &storage,
         &mut visible,
         minute,
         Some(&click.press.button),
@@ -667,7 +672,7 @@ fn press(
     }
     if let Some(data) = next {
         replace(
-            &dir,
+            &storage,
             &format!(".{}.state", package.source.id),
             &serde_json::to_vec(&(package.signer, data))?,
         )?;
@@ -700,7 +705,7 @@ impl Attempts {
     }
 }
 
-fn grants(path: &Path) -> io::Result<(File, Vec<Grant>)> {
+fn private_directory(path: &Path) -> io::Result<File> {
     let dir = File::from(openat2(
         CWD,
         path,
@@ -712,6 +717,11 @@ fn grants(path: &Path) -> io::Result<(File, Vec<Grant>)> {
     if meta.uid() != geteuid().as_raw() || meta.mode() & 0o077 != 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    Ok(dir)
+}
+
+fn grants(path: &Path) -> io::Result<(File, Vec<Grant>)> {
+    let dir = private_directory(path)?;
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Record {
@@ -738,12 +748,14 @@ fn grants(path: &Path) -> io::Result<(File, Vec<Grant>)> {
 
 fn refresh(
     path: &Path,
+    storage: &Path,
     mut previous: Vec<Installed>,
     attempts: &mut Attempts,
 ) -> io::Result<Vec<Installed>> {
     let retired = std::mem::take(&mut POLICY.write().unwrap().retired);
     previous.retain(|c| !retired.contains(&c.package.source.id));
     let (dir, grants) = grants(path)?;
+    let storage = &private_directory(storage)?;
     let mut active = Vec::new();
     let mut remaining = BUDGET - serde_json::to_vec(&Event::Components(vec![]))?.len();
     let mut updates = Vec::new();
@@ -787,12 +799,25 @@ fn refresh(
     let start = Instant::now();
     for (grant, key, old, size) in updates {
         remaining += size;
+        if old.is_none() {
+            storage.try_lock()?;
+            for (suffix, limit) in [("accepted", BUDGET + SIGNATURE_BYTES), ("state", BUDGET)] {
+                let name = format!(".{}.{suffix}", grant.id);
+                if rustix::fs::statat(storage, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                    .is_err_and(|e| e == rustix::io::Errno::NOENT)
+                    && let Ok(bytes) = read(&dir, &name, limit, 0o077)
+                {
+                    replace(storage, &name, &bytes)?;
+                }
+            }
+            storage.unlock()?;
+        }
         let published = grant.published(&dir).ok();
         let previous = old.as_ref().map(|c| &c.package);
         let changed = published.filter(|bytes| previous.is_none_or(|p| p.signed != *bytes));
         let cached = if previous.is_none() || changed.is_some() {
             grant
-                .accepted(&dir, &key)
+                .accepted(storage, &key)
                 .filter(|p| previous.is_none_or(|old| p.source.version > old.source.version))
         } else {
             None
@@ -807,14 +832,14 @@ fn refresh(
             .map(|p| (p, true))
             .chain(cached.map(|p| (p, false)))
         {
-            let Some(visible) = package.render(&dir, attempts, minute, start) else {
+            let Some(visible) = package.render(storage, attempts, minute, start) else {
                 continue;
             };
             let cost = serde_json::to_vec(&visible)?.len() + 1;
             if cost > remaining {
                 continue;
             }
-            if publish && let Err(error) = package.persist(&dir, grant) {
+            if publish && let Err(error) = package.persist(storage, grant) {
                 if error.kind() == io::ErrorKind::AlreadyExists || old.is_some() {
                     continue;
                 }
@@ -829,7 +854,7 @@ fn refresh(
         } else if let Some(mut c) = old {
             let mut cost = size;
             if c.package.program.is_some()
-                && let Some(visible) = c.package.render(&dir, attempts, minute, start)
+                && let Some(visible) = c.package.render(storage, attempts, minute, start)
             {
                 let updated = serde_json::to_vec(&visible)?.len() + 1;
                 if updated <= remaining {
@@ -867,6 +892,23 @@ pub fn start(
     channel: UnixDatagram,
     controls: SyncSender<Request>,
 ) -> io::Result<Control> {
+    let source = ring::digest::digest(
+        &ring::digest::SHA256,
+        directory.as_os_str().as_encoded_bytes(),
+    );
+    let storage = winnerboard_session::persistence::data_directory()?
+        .join("components")
+        .join(
+            source
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+        );
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&storage)?;
     let (wake, control) = UnixDatagram::pair()?;
     wake.set_nonblocking(true)?;
     control.set_nonblocking(true)?;
@@ -910,14 +952,23 @@ pub fn start(
                 // Watch before reading: an upgrade during validation must trigger another pass.
                 let watch = watch(&directory).ok();
                 let start = Instant::now();
-                active = refresh(&directory, active, &mut attempts).unwrap_or_else(|_| {
-                    attempts.tried.clear();
-                    Vec::new()
-                });
+                active =
+                    refresh(&directory, &storage, active, &mut attempts).unwrap_or_else(|_| {
+                        attempts.tried.clear();
+                        Vec::new()
+                    });
                 let clicked = incoming.try_recv().ok();
                 let again = clicked.is_some();
                 if let Some(click) = clicked
-                    && press(&directory, &mut active, click, &network, &controls).is_err()
+                    && press(
+                        &directory,
+                        &storage,
+                        &mut active,
+                        click,
+                        &network,
+                        &controls,
+                    )
+                    .is_err()
                 {
                     let _ = channel.send(
                         &serde_json::to_vec(&Event::Error("Widget action failed".into())).unwrap(),

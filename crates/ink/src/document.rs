@@ -1,7 +1,7 @@
 use crate::annotation::Annotation;
 use serde::{Deserialize, Serialize};
 use std::{
-    env, fs,
+    fs,
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -85,18 +85,7 @@ impl Document {
         if document.annotation.is_some() {
             return Ok(document);
         }
-        let directory = env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| {
-                env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .filter(|path| path.is_absolute())
-                    .map(|home| home.join(".local/share"))
-            })
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no data directory"))?
-            .join("winnerboard");
-        document.directory = directory;
+        document.directory = winnerboard_session::persistence::data_directory()?;
         document.saved = read(&document.directory.join("ink.json"))?;
         let Some(bytes) = &document.saved else {
             return Ok(document);

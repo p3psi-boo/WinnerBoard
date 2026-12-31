@@ -885,7 +885,7 @@ fn main() -> Result<()> {
         }
         if save_deadline.is_some_and(|time| Instant::now() >= time) {
             save_deadline = None;
-            state.save_settings();
+            state.save_session();
         }
         state.popups.cleanup();
         layer_map_for_output(&state.output).cleanup();
@@ -995,9 +995,7 @@ fn main() -> Result<()> {
     state.disconnect_agent();
     state.stop_remote();
     state.metrics.report();
-    if state.desktop.settings.restore_session {
-        state.save_settings();
-    }
+    state.save_session();
     if let Some(writer) = state.writer.take() {
         writer.finish()?;
     }

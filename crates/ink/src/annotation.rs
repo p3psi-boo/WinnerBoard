@@ -1,7 +1,7 @@
 use crate::{Result, document::Document, paint};
 use pangocairo::cairo::{Context, Format, ImageSurface};
 use std::{
-    env, fs,
+    fs,
     io::Read,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::PathBuf,
@@ -35,16 +35,8 @@ impl Annotation {
     }
 
     pub fn export(&self, document: &Document) -> Result<PathBuf> {
-        let directory = env::var_os("XDG_PICTURES_DIR")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| {
-                env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_absolute())
-                    .map(|p| p.join("Pictures"))
-            })
-            .ok_or("no pictures directory")?;
+        let directory =
+            winnerboard_session::persistence::user_directory("XDG_PICTURES_DIR", "Pictures")?;
         let [_, _, w, h] = self.crop;
         let image = ImageSurface::create(Format::Rgb24, w, h)?;
         paint::content(document, &Context::new(&image)?)?;

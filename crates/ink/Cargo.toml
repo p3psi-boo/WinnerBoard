@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+winnerboard-session.workspace = true
 winnerboard-graphics.workspace = true
 winnerboard-input.workspace = true
 cairo-rs = { version = "0.22", default-features = false, features = ["png"] }

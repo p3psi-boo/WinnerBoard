@@ -149,9 +149,9 @@ fn main() -> io::Result<()> {
                 }
                 ServiceAccess::Annotations | ServiceAccess::Previews => {}
             },
-            Request::Launch(id) => {
+            Request::Launch { id, pen_only } => {
                 if let Some(apps) = &applications {
-                    match apps.launch(&id) {
+                    match apps.launch(&id, pen_only) {
                         Ok(()) => send(Event::Launched(id))?,
                         Err(_) => send(Event::Error("Could not open application".into()))?,
                     };

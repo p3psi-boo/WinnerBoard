@@ -363,7 +363,6 @@ export type Action =
   | { pinHub: boolean }
   | { scrollSpeed: number }
   | { mouseScrollSpeed: number }
-  | { restoreSession: boolean }
   | { setWifi: boolean }
   | { setBluetooth: boolean }
   | { setPowerSaver: boolean }

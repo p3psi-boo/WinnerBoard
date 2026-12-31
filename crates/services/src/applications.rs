@@ -118,7 +118,7 @@ impl Applications {
         self.0.iter().map(|(app, _)| app)
     }
 
-    pub fn launch(&self, id: &str) -> io::Result<()> {
+    pub fn launch(&self, id: &str, pen_only: bool) -> io::Result<()> {
         let (_, path) = self
             .0
             .iter()
@@ -126,10 +126,7 @@ impl Applications {
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         let mut command = if id == "weston-terminal" || id == "winnerboard-ink" {
             let mut app = Command::new(path);
-            if id == "winnerboard-ink"
-                && winnerboard_session::persistence::load()?
-                    .is_some_and(|state| state.settings.pen_only)
-            {
+            if id == "winnerboard-ink" && pen_only {
                 app.arg("--pen-only");
             }
             app

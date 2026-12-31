@@ -226,7 +226,6 @@ impl State {
                 config.failed();
             } else {
                 config.succeeded();
-                self.save_settings();
                 self.sync_output_management();
             }
         }

@@ -686,7 +686,6 @@ pub enum Action {
     PinHub(bool),
     ScrollSpeed(u16),
     MouseScrollSpeed(u16),
-    RestoreSession(bool),
     SetDeviceMode(DeviceMode),
     UseComponents(bool),
     SetComponent {

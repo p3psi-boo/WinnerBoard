@@ -1,4 +1,5 @@
-use crate::{OutputKey, SavedDesktop};
+use crate::{OutputKey, Recovery, SavedDesktop};
+use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
     io::{self, Read, Write},
@@ -7,24 +8,86 @@ use std::{
     sync::{Arc, Mutex, mpsc},
     thread,
 };
-use winnerboard_core::{MAX_SNAPSHOT_SIZE, WorkspaceId};
+use winnerboard_core::{Layout, MAX_SNAPSHOT_SIZE, Settings, WorkspaceId};
 
-fn directory() -> io::Result<PathBuf> {
-    env::var_os("XDG_STATE_HOME")
+pub const WORKSPACES: [(WorkspaceId, &str); 2] =
+    [(WorkspaceId(1), "Reading"), (WorkspaceId(2), "Coding")];
+
+fn home(variable: &str, fallback: &str) -> io::Result<PathBuf> {
+    env::var_os(variable)
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| {
-            env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .map(|home| home.join(".local/state"))
+            env::home_dir()
+                .filter(|home| home.is_absolute())
+                .map(|home| home.join(fallback))
         })
-        .map(|root| root.join("winnerboard"))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no state directory"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no {variable}")))
 }
 
-fn read(path: &Path) -> io::Result<Option<SavedDesktop>> {
-    let metadata = match path.symlink_metadata() {
+fn state_directory() -> io::Result<PathBuf> {
+    Ok(home("XDG_STATE_HOME", ".local/state")?.join("winnerboard"))
+}
+
+pub fn data_directory() -> io::Result<PathBuf> {
+    Ok(home("XDG_DATA_HOME", ".local/share")?.join("winnerboard"))
+}
+
+pub fn user_directory(key: &str, default: &str) -> io::Result<PathBuf> {
+    let base = env::home_dir()
+        .filter(|path| path.is_absolute())
+        .ok_or(io::ErrorKind::NotFound)?;
+    let path = home("XDG_CONFIG_HOME", ".config")?.join("user-dirs.dirs");
+    let mut dirs = String::new();
+    match path.metadata() {
+        Ok(meta) if meta.is_file() && meta.len() <= 65536 => {
+            fs::File::open(path)?
+                .take(65537)
+                .read_to_string(&mut dirs)?;
+            if dirs.len() > 65536 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+        _ => return Err(io::ErrorKind::InvalidData.into()),
+    }
+    let directory = if let Some((_, value)) = dirs
+        .lines()
+        .rev()
+        .filter_map(|line| line.split_once('='))
+        .find(|(name, _)| name.trim() == key)
+    {
+        let value = value
+            .trim()
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .ok_or(io::ErrorKind::InvalidData)?;
+        if let Some(relative) = value.strip_prefix("$HOME/") {
+            base.join(relative.trim_start_matches('/'))
+        } else {
+            PathBuf::from(value)
+        }
+    } else {
+        base.join(default)
+    };
+    if !directory.is_absolute()
+        || directory == base
+        || directory
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(directory)
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path, config: bool) -> io::Result<Option<T>> {
+    let metadata = match if config {
+        path.metadata()
+    } else {
+        path.symlink_metadata()
+    } {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
@@ -39,8 +102,15 @@ fn read(path: &Path) -> io::Result<Option<SavedDesktop>> {
     if bytes.len() > MAX_SNAPSHOT_SIZE {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let mut snapshot: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn read(path: &Path) -> io::Result<Option<SavedDesktop>> {
+    let Some(mut snapshot) = read_json::<serde_json::Value>(path, false)? else {
+        return Ok(None);
+    };
     if let Some(settings) = snapshot["settings"].as_object_mut()
         && !settings.contains_key("mouseScrollSpeed")
         && let Some(speed) = settings.get("scrollSpeed")
@@ -49,11 +119,8 @@ fn read(path: &Path) -> io::Result<Option<SavedDesktop>> {
     }
     let mut value: SavedDesktop = serde_json::from_value(snapshot)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    if value.version == 1 && value.desks.is_empty() && value.windows.is_empty() {
-        value.desks = vec![
-            (WorkspaceId(1), "Reading".into()),
-            (WorkspaceId(2), "Coding".into()),
-        ];
+    if value.version == 1 && value.desks.is_empty() && value.recovery.windows.is_empty() {
+        value.desks = WORKSPACES.map(|(id, name)| (id, name.into())).into();
         value.version = 2;
     }
     validate(&value)?;
@@ -64,20 +131,10 @@ fn validate(value: &SavedDesktop) -> io::Result<()> {
     let settings = &value.settings;
     let desks = &value.desks;
     let known = |id| desks.iter().any(|(other, _)| *other == id);
-    let valid_geometry = |window: &crate::SavedWindow| {
-        known(window.workspace)
-            && window
-                .size
-                .is_none_or(|size| size.into_iter().all(|n| (1..=16_384).contains(&n)))
-    };
     if value.version != 2
         || !(1..=16).contains(&desks.len())
         || desks.len() != value.layouts.len()
         || !known(value.workspace)
-        || value.columns.len() > desks.len()
-        || value.columns.iter().enumerate().any(|(i, (id, _))| {
-            !known(*id) || value.columns[..i].iter().any(|(other, _)| other == id)
-        })
         || value.pointer_profiles.len() > 64
         || value.pointer_profiles.iter().any(|(key, options)| {
             key.is_empty()
@@ -148,11 +205,39 @@ fn validate(value: &SavedDesktop) -> io::Result<()> {
         || !(8..=32).contains(&settings.edge_width)
         || !(150..=750).contains(&settings.overview_delay)
         || settings.auto_lock_minutes > 120
+        || settings
+            .pinned
+            .iter()
+            .chain(&settings.recent)
+            .any(|id| id.is_empty() || id.contains('/') || id.chars().any(char::is_control))
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    validate_recovery(&value.recovery, desks)
+}
+
+fn validate_recovery(value: &Recovery, desks: &[(WorkspaceId, String)]) -> io::Result<()> {
+    let known = |id| desks.iter().any(|(other, _)| *other == id);
+    let valid_geometry = |window: &crate::SavedWindow| {
+        known(window.workspace)
+            && window
+                .size
+                .is_none_or(|size| size.into_iter().all(|n| (1..=16_384).contains(&n)))
+    };
+    if value.columns.len() > desks.len()
+        || value.columns.iter().enumerate().any(|(i, (id, _))| {
+            !known(*id) || value.columns[..i].iter().any(|(other, _)| other == id)
+        })
         || value.windows.len() > 48
         || value.windows.iter().any(|window| {
             !valid_geometry(window)
+                || window.app.is_empty()
                 || window.app.starts_with('-')
-                || window.app.chars().any(char::is_whitespace)
+                || window.app.contains('/')
+                || window
+                    .app
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
         })
         || value.sessions.len() > 32
         || value
@@ -172,31 +257,136 @@ fn validate(value: &SavedDesktop) -> io::Result<()> {
                         .iter()
                         .any(|(id, key, _)| id == token && key == name)
             })
-        || settings
-            .pinned
-            .iter()
-            .chain(&settings.recent)
-            .chain(value.windows.iter().map(|window| &window.app))
-            .any(|id| id.is_empty() || id.contains('/') || id.chars().any(char::is_control))
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(())
 }
 
-pub fn load() -> io::Result<Option<SavedDesktop>> {
-    read(&directory()?.join("desktop.json"))
+pub fn load_config() -> io::Result<Option<SavedDesktop>> {
+    let dirs = env::var_os("XDG_CONFIG_DIRS")
+        .filter(|dirs| !dirs.is_empty())
+        .unwrap_or_else(|| "/etc/xdg".into());
+    for root in home("XDG_CONFIG_HOME", ".config")
+        .into_iter()
+        .chain(env::split_paths(&dirs).filter(|dir| dir.is_absolute()))
+    {
+        let path = root.join("winnerboard/desktop.json");
+        let Some(mut config) =
+            read_json::<serde_json::Map<String, serde_json::Value>>(&path, true)?
+        else {
+            continue;
+        };
+        if config.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "settings" | "workspace" | "desks" | "layouts" | "outputs" | "pointerProfiles"
+            )
+        }) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        config.insert("version".into(), 2.into());
+        let settings = config
+            .entry("settings")
+            .or_insert_with(|| serde_json::json!({}));
+        let defaults = serde_json::to_value(Settings::default())?;
+        if settings.as_object().is_none_or(|fields| {
+            fields.keys().any(|key| {
+                matches!(key.as_str(), "note" | "tasks" | "recent") || defaults.get(key).is_none()
+            })
+        }) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        config
+            .entry("desks")
+            .or_insert_with(|| serde_json::json!(WORKSPACES));
+        let desks = config["desks"]
+            .as_array()
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let count = desks.len();
+        if !(1..=16).contains(&count) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let workspace = desks[0][0].clone();
+        config.entry("workspace").or_insert(workspace);
+        config
+            .entry("layouts")
+            .or_insert_with(|| serde_json::json!(vec![Layout::Floating; count]));
+        let desktop = serde_json::from_value(serde_json::Value::Object(config))?;
+        validate(&desktop)?;
+        return Ok(Some(desktop));
+    }
+    Ok(None)
+}
+
+pub fn load_recovery(desks: &[(WorkspaceId, String)]) -> io::Result<Recovery> {
+    let mut recovery =
+        read_json::<Recovery>(&state_directory()?.join("session.json"), false)?.unwrap_or_default();
+    let known = |id| desks.iter().any(|(other, _)| *other == id);
+    recovery.columns.retain(|(id, _)| known(*id));
+    recovery.windows.retain(|window| known(window.workspace));
+    recovery
+        .sessions
+        .retain(|(_, _, window)| known(window.workspace));
+    validate_recovery(&recovery, desks)?;
+    Ok(recovery)
+}
+
+#[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserData {
+    pub note: String,
+    pub tasks: Vec<(String, bool)>,
+}
+
+impl UserData {
+    fn validate(&self) -> io::Result<()> {
+        if self.note.len() > 768
+            || self.tasks.len() > 32
+            || self.tasks.iter().any(|(task, _)| task.len() > 160)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    pub fn load() -> io::Result<Self> {
+        let path = data_directory()?.join("hub.json");
+        if let Some(data) = read_json::<Self>(&path, false)? {
+            data.validate()?;
+            return Ok(data);
+        }
+        let Some(legacy) = read(&state_directory()?.join("desktop.json"))? else {
+            return Ok(Self::default());
+        };
+        let data = Self {
+            note: legacy.settings.note,
+            tasks: legacy.settings.tasks,
+        };
+        if data != Self::default()
+            && let Err(error) = save(&path, &data)
+        {
+            eprintln!("Migrating notes and tasks: {error}");
+        }
+        Ok(data)
+    }
+}
+
+#[derive(Default)]
+struct Pending {
+    data: Option<UserData>,
+    recovery: Option<Recovery>,
 }
 
 pub struct Writer {
-    pending: Arc<Mutex<Option<SavedDesktop>>>,
+    pending: Arc<Mutex<Pending>>,
     wake: mpsc::SyncSender<()>,
     worker: thread::JoinHandle<()>,
 }
 
 impl Writer {
     pub fn start(failed: impl Fn() + Send + 'static) -> io::Result<Self> {
-        let pending = Arc::<Mutex<Option<SavedDesktop>>>::default();
+        let pending = Arc::<Mutex<Pending>>::default();
         let next = pending.clone();
         let (wake, requests) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
@@ -204,19 +394,30 @@ impl Writer {
             .spawn(move || {
                 let mut last = None;
                 for () in requests {
-                    // Drop the mailbox lock before comparing, serializing or syncing to disk.
-                    let Some(desktop) = next.lock().unwrap().take() else {
-                        continue;
-                    };
-                    if last.as_ref() == Some(&desktop) {
-                        continue;
+                    let Pending { data, recovery } = std::mem::take(&mut *next.lock().unwrap());
+                    if let Some(data) = data
+                        && let Err(error) = data_directory().and_then(|dir| {
+                            let path = dir.join("hub.json");
+                            if let Some(current) = read_json::<UserData>(&path, false)? {
+                                current.validate()?;
+                            }
+                            save(&path, &data)
+                        })
+                    {
+                        eprintln!("Saving notes and tasks: {error}");
+                        failed();
                     }
-                    match save(&desktop) {
-                        Ok(()) => last = Some(desktop),
-                        Err(error) => {
-                            last = None;
-                            eprintln!("Saving desktop: {error}");
-                            failed();
+                    if let Some(recovery) = recovery
+                        && last.as_ref() != Some(&recovery)
+                    {
+                        match state_directory()
+                            .and_then(|dir| save(&dir.join("session.json"), &recovery))
+                        {
+                            Ok(()) => last = Some(recovery),
+                            Err(error) => {
+                                eprintln!("Saving session: {error}");
+                                failed();
+                            }
                         }
                     }
                 }
@@ -228,11 +429,22 @@ impl Writer {
         })
     }
 
-    pub fn submit(&self, desktop: SavedDesktop) {
-        if self.pending.lock().unwrap().replace(desktop).is_none()
-            && let Err(error) = self.wake.try_send(())
-        {
-            eprintln!("Scheduling desktop save: {error}");
+    pub fn submit_data(&self, settings: &Settings) {
+        self.pending.lock().unwrap().data = Some(UserData {
+            note: settings.note.clone(),
+            tasks: settings.tasks.clone(),
+        });
+        self.notify();
+    }
+
+    pub fn submit_recovery(&self, recovery: Recovery) {
+        self.pending.lock().unwrap().recovery = Some(recovery);
+        self.notify();
+    }
+
+    fn notify(&self) {
+        if let Err(mpsc::TrySendError::Disconnected(())) = self.wake.try_send(()) {
+            eprintln!("Desktop save worker stopped unexpectedly");
         }
     }
 
@@ -244,24 +456,21 @@ impl Writer {
     }
 }
 
-fn save(value: &SavedDesktop) -> io::Result<()> {
-    validate(value)?;
+fn save(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let bytes = serde_json::to_vec(value)?;
     if bytes.len() > MAX_SNAPSHOT_SIZE {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let dir = directory()?;
+    let dir = path.parent().unwrap();
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&dir)?;
+        .create(dir)?;
     if !dir.symlink_metadata()?.is_dir() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-    let path = dir.join("desktop.json");
-    read(&path)?;
-    let temp = dir.join(format!(".desktop.{}.tmp", std::process::id()));
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut file = fs::File::options()
         .write(true)
         .create_new(true)
@@ -306,7 +515,7 @@ mod tests {
                 (WorkspaceId(2), "Coding".into())
             ]
         );
-        assert!(restored.windows.is_empty());
+        assert!(restored.recovery.windows.is_empty());
 
         let reject = |bytes: &str| -> io::Result<()> {
             fs::write(&path, bytes)?;
@@ -343,8 +552,8 @@ mod tests {
         snapshot["settings"] = json!({"grid": 2, "scrollSpeed": 25});
         fs::write(&path, snapshot.to_string())?;
         let restored = read(&path)?.unwrap();
-        assert_eq!(restored.windows[0].workspace, WorkspaceId(1));
-        assert_eq!(restored.windows[0].size, Some([800, 600]));
+        assert_eq!(restored.recovery.windows[0].workspace, WorkspaceId(1));
+        assert_eq!(restored.recovery.windows[0].size, Some([800, 600]));
         fs::remove_file(path)?;
         fs::remove_dir(dir)
     }

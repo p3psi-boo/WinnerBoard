@@ -531,7 +531,7 @@ impl State {
             return Ok(());
         }
         // Restored virtual displays must not change the target of an explicit capture grant.
-        if !capture && self.desktop.settings.restore_session {
+        if !capture {
             for saved in self.extra.saved.clone() {
                 if matches!(saved.key, OutputKey::Virtual(_))
                     && self.available_desk(saved.workspace)
@@ -857,8 +857,6 @@ impl State {
         if let Err(error) = result {
             self.desktop.message = Some(error.to_string());
             self.wm.changed = true;
-        } else {
-            self.save_settings();
         }
     }
 

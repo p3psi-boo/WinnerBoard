@@ -1,8 +1,7 @@
 use std::{
     cmp::Reverse,
     collections::BTreeSet,
-    env, fs,
-    io::{self, Read},
+    env, fs, io,
     os::unix::{fs::MetadataExt, net::UnixDatagram},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
@@ -26,46 +25,13 @@ fn roots() -> Vec<PathBuf> {
     let Some(home) = env::home_dir().filter(|p| p.is_absolute()) else {
         return Vec::new();
     };
-    let config = env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| home.join(".config"))
-        .join("user-dirs.dirs");
-    let mut dirs = String::new();
-    match config.symlink_metadata() {
-        Ok(meta) if meta.is_file() && meta.len() <= 65536 => {
-            if fs::File::open(config)
-                .and_then(|f| f.take(65537).read_to_string(&mut dirs))
-                .is_err()
-                || dirs.len() > 65536
-            {
-                return Vec::new();
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        _ => return Vec::new(),
-    }
     [
         ("XDG_DOCUMENTS_DIR", "Documents"),
         ("XDG_DOWNLOAD_DIR", "Downloads"),
     ]
     .into_iter()
     .filter_map(|(key, default)| {
-        let value = dirs
-            .lines()
-            .rev()
-            .filter_map(|line| line.split_once('='))
-            .find(|(name, _)| name.trim() == key);
-        let root = if let Some((_, value)) = value {
-            let value = value.trim().strip_prefix('"')?.strip_suffix('"')?;
-            if let Some(relative) = value.strip_prefix("$HOME/") {
-                home.join(relative.trim_start_matches('/'))
-            } else {
-                PathBuf::from(value)
-            }
-        } else {
-            home.join(default)
-        };
+        let root = winnerboard_session::persistence::user_directory(key, default).ok()?;
         if !root.is_absolute()
             || home.starts_with(&root)
             || root.as_os_str().len() > 4096

@@ -42,6 +42,9 @@ impl X11 {
     pub fn start(socket: &OsStr, events: &EventLoop<State>) -> Result<()> {
         let parent =
             PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("Missing XDG_RUNTIME_DIR")?);
+        if !parent.is_absolute() {
+            return Err("Invalid XDG_RUNTIME_DIR".into());
+        }
         let runtime = tempfile::Builder::new()
             .prefix("wb-x11-")
             .permissions(fs::Permissions::from_mode(0o700))

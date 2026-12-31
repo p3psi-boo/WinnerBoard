@@ -24,7 +24,7 @@ use winnerboard_core::{
         Accent, Component, ComponentInput, Theme, WidgetEffect, WidgetLocation, WidgetPress,
     },
 };
-use winnerboard_session::{Event, Request, SavedDesktop, persistence};
+use winnerboard_session::{Event, Recovery, Request, persistence};
 
 use crate::{Result, State};
 
@@ -335,30 +335,47 @@ impl State {
     }
 
     pub(crate) fn restore_desktop(&mut self) -> ServiceStart {
-        match persistence::load() {
-            Ok(Some(saved)) => {
-                self.desktop.settings = saved.settings;
-                self.wm.restore_desks(saved.desks, saved.layouts);
-                self.extra.saved = saved.outputs;
-                self.pointer_profiles = saved.pointer_profiles;
+        let mut start = ServiceStart::FirstRun;
+        match persistence::load_config() {
+            Ok(Some(config)) => {
+                self.desktop.settings = config.settings;
+                self.wm.restore_desks(config.desks, config.layouts);
+                self.extra.saved = config.outputs;
+                self.pointer_profiles = config.pointer_profiles;
                 #[cfg(feature = "tty")]
                 self.apply_input_settings();
-                if self.desktop.settings.restore_session {
-                    self.wm.restore_columns(saved.columns);
-                    self.sessions.load(saved.sessions);
-                }
-                if self.desktop.can_launch && self.desktop.settings.restore_session {
-                    self.restore_windows = saved.windows;
-                }
-                self.activate_workspace(saved.workspace);
-                ServiceStart::Login
+                self.activate_workspace(config.workspace);
+                start = ServiceStart::Login;
             }
-            Ok(None) => ServiceStart::FirstRun,
+            Ok(None) => {}
             Err(error) => {
-                eprintln!("Reading desktop: {error}");
-                ServiceStart::Login
+                eprintln!("Reading desktop configuration: {error}");
+                self.desktop.message = Some("Could not load desktop configuration".into());
             }
         }
+        match persistence::UserData::load() {
+            Ok(data) => {
+                self.desktop.settings.note = data.note;
+                self.desktop.settings.tasks = data.tasks;
+            }
+            Err(error) => {
+                eprintln!("Reading notes and tasks: {error}");
+                self.desktop.message = Some("Could not load notes and tasks".into());
+            }
+        }
+        if self.desktop.settings.restore_session {
+            match persistence::load_recovery(&self.wm.desks) {
+                Ok(saved) => {
+                    self.wm.restore_columns(saved.columns);
+                    self.sessions.load(saved.sessions);
+                    if self.desktop.can_launch {
+                        self.restore_windows = saved.windows;
+                    }
+                }
+                Err(error) => eprintln!("Reading session: {error}"),
+            }
+        }
+        start
     }
 
     pub(crate) fn start_services(
@@ -518,37 +535,21 @@ impl State {
         }
     }
 
-    pub fn save_settings(&self) {
-        if let Some(writer) = &self.writer {
-            writer.submit(SavedDesktop {
-                version: 2,
-                desks: self.wm.desks.clone(),
-                outputs: self.saved_outputs(),
-                pointer_profiles: self.pointer_profiles.clone(),
-                columns: if self.desktop.settings.restore_session {
-                    self.wm.saved_columns()
-                } else {
-                    Vec::new()
-                },
-                sessions: if self.desktop.settings.restore_session {
-                    self.sessions
-                        .snapshot()
-                        .into_iter()
-                        .filter(|(_, _, window)| {
-                            self.wm.desks.iter().any(|(id, _)| *id == window.workspace)
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                },
-                windows: if self.desktop.settings.restore_session {
-                    self.saved_windows()
-                } else {
-                    Vec::new()
-                },
-                workspace: self.wm.active_id(),
-                layouts: self.wm.layouts(),
-                settings: self.desktop.settings.clone(),
+    pub fn save_session(&self) {
+        if self.desktop.settings.restore_session
+            && let Some(writer) = &self.writer
+        {
+            writer.submit_recovery(Recovery {
+                columns: self.wm.saved_columns(),
+                sessions: self
+                    .sessions
+                    .snapshot()
+                    .into_iter()
+                    .filter(|(_, _, window)| {
+                        self.wm.desks.iter().any(|(id, _)| *id == window.workspace)
+                    })
+                    .collect(),
+                windows: self.saved_windows(),
             });
         }
     }
@@ -657,7 +658,10 @@ impl State {
                     self.restore_windows.truncate(12);
                     self.restore_windows.retain(|window| {
                         service
-                            .try_send(Request::Launch(window.app.clone()))
+                            .try_send(Request::Launch {
+                                id: window.app.clone(),
+                                pen_only: self.desktop.settings.pen_only,
+                            })
                             .is_ok()
                     });
                 }
@@ -754,7 +758,6 @@ impl State {
                 if self.desktop.app_page.is_some() && self.desktop.page != Page::Launcher {
                     self.browse_apps(String::new(), 0);
                 }
-                self.save_settings();
             }
             Event::Error(message) => self.desktop.message = Some(message),
         }
@@ -1259,7 +1262,10 @@ impl State {
                 {
                     self.transitions.launch(id.clone(), rect);
                 }
-                self.request(Request::Launch(id.clone()))
+                self.request(Request::Launch {
+                    id: id.clone(),
+                    pen_only: self.desktop.settings.pen_only,
+                })
             }
             Action::RefreshHub if self.desktop.hub_available && self.hub_visible() => {
                 self.request(Request::RefreshHub)
@@ -1327,6 +1333,13 @@ impl State {
             }
             preference => {
                 let settings = &mut self.desktop.settings;
+                let edits_data = matches!(
+                    preference,
+                    Action::AddTask(_)
+                        | Action::ToggleTask(_)
+                        | Action::RemoveTask(_)
+                        | Action::SaveNote(_)
+                );
                 match preference {
                     Action::ReorderPin { id, index } => {
                         let Some(old) = settings.pinned.iter().position(|pin| pin == &id) else {
@@ -1391,7 +1404,6 @@ impl State {
                     {
                         settings.auto_lock_minutes = minutes
                     }
-                    Action::RestoreSession(value) => settings.restore_session = value,
                     Action::PenOnly(value) => settings.pen_only = value,
                     Action::Gestures(bindings) if bindings.valid() => settings.gestures = bindings,
                     Action::WorkspaceSwipe(value) => settings.workspace_swipe = value,
@@ -1466,8 +1478,10 @@ impl State {
                         self.apply_input_settings();
                     }
                 }
+                if edits_data && let Some(writer) = &self.writer {
+                    writer.submit_data(&self.desktop.settings);
+                }
                 self.wm.changed = true;
-                self.save_settings();
             }
         }
     }

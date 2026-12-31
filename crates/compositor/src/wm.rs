@@ -20,11 +20,8 @@ use winnerboard_core::{
 };
 
 use crate::{State, animation::Slide, protocol::decoration_height};
-use winnerboard_session::SavedWindow;
+use winnerboard_session::{SavedWindow, persistence::WORKSPACES};
 use xdg_toplevel::ResizeEdge;
-
-pub const WORKSPACES: [(WorkspaceId, &str); 2] =
-    [(WorkspaceId(1), "Reading"), (WorkspaceId(2), "Coding")];
 
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Mode {
@@ -405,10 +402,6 @@ impl WindowManager {
             size.h = (size.h - self.shelf_height.max(height)).max(1);
         }
         size
-    }
-
-    pub fn layouts(&self) -> Vec<Layout> {
-        self.states.iter().map(|desk| desk.layout).collect()
     }
 
     fn allowed_mode(&self, index: usize, surface: &ToplevelSurface, mut mode: Mode) -> Mode {
@@ -1492,7 +1485,6 @@ impl State {
     fn desks_changed(&mut self) {
         self.wm.changed = true;
         self.redraw = true;
-        self.save_settings();
     }
 
     pub fn create_desk(&mut self, name: String) {
@@ -2032,7 +2024,6 @@ impl State {
         self.wm.layout(index);
         self.wm.changed = true;
         self.redraw = true;
-        self.save_settings();
     }
 
     pub fn toggle_split(&mut self) {
@@ -2097,7 +2088,6 @@ impl State {
         self.wm.space_mut().refresh();
         self.wm.active = index;
         self.wm.space_mut().map_output(&self.output, (0, 0));
-        self.save_settings();
         self.wm.slide = slide;
         let desk = &self.wm.states[index];
         let top = if desk.restore_column.is_some() && !self.wm.compact(index) {
