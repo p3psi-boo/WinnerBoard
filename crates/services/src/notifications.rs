@@ -7,7 +7,15 @@ use std::{
 };
 use winnerboard_core::Notice;
 use winnerboard_session::Event;
-use zbus::{blocking::connection::Builder, fdo, object_server::SignalEmitter, zvariant::Value};
+use zbus::{
+    Connection, Message, ObjectServer,
+    blocking::connection::Builder,
+    fdo,
+    message::Header,
+    names::{InterfaceName, MemberName},
+    object_server::{DispatchResult2, Interface, SignalEmitter},
+    zvariant::{OwnedValue, Type, Value},
+};
 
 const LIMIT: usize = 12;
 const NAME: &str = "org.freedesktop.Notifications";
@@ -47,34 +55,148 @@ impl Drop for Notifications {
 
 struct Server(SyncSender<Command>);
 
-#[zbus::interface(name = "org.freedesktop.Notifications", spawn = false)]
-impl Server {
-    fn get_capabilities(&self) -> Vec<&str> {
-        vec!["body", "actions"]
+#[derive(serde::Deserialize, Type)]
+struct Notify<'a> {
+    app_name: &'a str,
+    replaces_id: u32,
+    _app_icon: &'a str,
+    summary: &'a str,
+    body: &'a str,
+    actions: Vec<&'a str>,
+    hints: HashMap<&'a str, Value<'a>>,
+    expire_timeout: i32,
+}
+
+// #[zbus::interface] would advertise a single struct instead of Notify's eight arguments.
+#[zbus::export::async_trait::async_trait]
+impl Interface for Server {
+    fn name() -> InterfaceName<'static> {
+        InterfaceName::from_static_str_unchecked(NAME)
     }
 
-    #[zbus(out_args("name", "vendor", "version", "spec_version"))]
-    fn get_server_information(&self) -> (&str, &str, &str, &str) {
-        (
-            "WinnerBoard",
-            "WinnerBoard",
-            env!("CARGO_PKG_VERSION"),
-            "1.2",
-        )
+    fn spawn_tasks_for_methods(&self) -> bool {
+        false
     }
 
-    fn notify(
+    fn call<'a>(
+        &'a self,
+        _: &'a ObjectServer,
+        connection: &'a Connection,
+        message: &'a Message,
+        name: MemberName<'a>,
+    ) -> DispatchResult2<'a> {
+        match name.as_str() {
+            "GetCapabilities" => DispatchResult2::new_async(connection, message, async {
+                Ok::<_, fdo::Error>(vec!["body", "actions"])
+            }),
+            "GetServerInformation" => DispatchResult2::new_async(connection, message, async {
+                Ok::<_, fdo::Error>((
+                    "WinnerBoard",
+                    "WinnerBoard",
+                    env!("CARGO_PKG_VERSION"),
+                    "1.2",
+                ))
+            }),
+            "Notify" => DispatchResult2::new_async(connection, message, async move {
+                self.notify(message.body().deserialize()?)
+            }),
+            "CloseNotification" => DispatchResult2::new_async(connection, message, async move {
+                self.0
+                    .send(Command::Close(message.body().deserialize()?, 3))
+                    .map_err(|_| fdo::Error::Failed("Service stopped".into()))
+            }),
+            _ => DispatchResult2::NotFound,
+        }
+    }
+
+    fn call_mut<'a>(
+        &'a mut self,
+        _: &'a ObjectServer,
+        _: &'a Connection,
+        _: &'a Message,
+        _: MemberName<'a>,
+    ) -> DispatchResult2<'a> {
+        DispatchResult2::NotFound
+    }
+
+    async fn get(
         &self,
-        app_name: &str,
-        replaces_id: u32,
-        app_icon: &str,
-        summary: &str,
-        body: &str,
-        actions: Vec<&str>,
-        hints: HashMap<&str, Value<'_>>,
-        expire_timeout: i32,
-    ) -> fdo::Result<u32> {
-        let _ = app_icon;
+        _: &str,
+        _: &ObjectServer,
+        _: &Connection,
+        _: Option<&Header<'_>>,
+        _: &SignalEmitter<'_>,
+    ) -> Option<fdo::Result<OwnedValue>> {
+        None
+    }
+
+    async fn get_all(
+        &self,
+        _: &ObjectServer,
+        _: &Connection,
+        _: Option<&Header<'_>>,
+        _: &SignalEmitter<'_>,
+    ) -> fdo::Result<HashMap<String, OwnedValue>> {
+        Ok(HashMap::new())
+    }
+
+    async fn set_mut(
+        &mut self,
+        _: &str,
+        _: &Value<'_>,
+        _: &ObjectServer,
+        _: &Connection,
+        _: Option<&Header<'_>>,
+        _: &SignalEmitter<'_>,
+    ) -> Option<fdo::Result<()>> {
+        None
+    }
+
+    fn introspect_to_writer(&self, writer: &mut dyn std::fmt::Write, level: usize) {
+        writeln!(
+            writer,
+            r#"{:level$}<interface name="{NAME}">
+    <method name="GetCapabilities">
+      <arg type="as" direction="out"/>
+    </method>
+    <method name="GetServerInformation">
+      <arg name="name" type="s" direction="out"/>
+      <arg name="vendor" type="s" direction="out"/>
+      <arg name="version" type="s" direction="out"/>
+      <arg name="spec_version" type="s" direction="out"/>
+    </method>
+    <method name="Notify">
+      <arg name="app_name" type="s" direction="in"/>
+      <arg name="replaces_id" type="u" direction="in"/>
+      <arg name="app_icon" type="s" direction="in"/>
+      <arg name="summary" type="s" direction="in"/>
+      <arg name="body" type="s" direction="in"/>
+      <arg name="actions" type="as" direction="in"/>
+      <arg name="hints" type="a{{sv}}" direction="in"/>
+      <arg name="expire_timeout" type="i" direction="in"/>
+      <arg type="u" direction="out"/>
+    </method>
+    <method name="CloseNotification">
+      <arg name="id" type="u" direction="in"/>
+    </method>
+    <signal name="ActionInvoked">
+      <arg name="id" type="u"/>
+      <arg name="action_key" type="s"/>
+    </signal>
+    <signal name="NotificationClosed">
+      <arg name="id" type="u"/>
+      <arg name="reason" type="u"/>
+    </signal>
+  </interface>"#,
+            ""
+        )
+        .unwrap();
+    }
+}
+
+impl Server {
+    fn notify(&self, request: Notify<'_>) -> fdo::Result<u32> {
+        let hints = request.hints;
         let tag = [
             "x-dunst-stack-tag",
             "x-canonical-private-synchronous",
@@ -90,8 +212,8 @@ impl Server {
         let mut notice = Notice {
             // Budget for the widest ID before the worker assigns or reuses one.
             id: u32::MAX,
-            app: app_name.chars().take(64).collect(),
-            summary: summary.chars().take(160).collect(),
+            app: request.app_name.chars().take(64).collect(),
+            summary: request.summary.chars().take(160).collect(),
             body: String::new(),
             urgency: match hints.get("urgency") {
                 Some(Value::U8(level @ 0..=2)) => *level,
@@ -116,8 +238,9 @@ impl Server {
                     + 1,
             ) // Array separator.
             .ok_or_else(|| fdo::Error::Failed("Notice exceeds snapshot budget".into()))?;
-        notice.id = replaces_id;
-        for [key, label] in actions
+        notice.id = request.replaces_id;
+        for [key, label] in request
+            .actions
             .as_chunks::<2>()
             .0
             .iter()
@@ -134,7 +257,7 @@ impl Server {
                 notice.actions.push(action);
             }
         }
-        for ch in body.chars().take(512) {
+        for ch in request.body.chars().take(512) {
             let size = match ch {
                 '"' | '\\' => 2,
                 '\x08' | '\t' | '\n' | '\x0c' | '\r' => 2,
@@ -148,39 +271,19 @@ impl Server {
             notice.body.push(ch);
         }
         let active = Active {
-            tag: tag.filter(|_| notice.app == app_name),
+            tag: tag.filter(|_| notice.app == request.app_name),
             notice,
             resident: matches!(hints.get("resident"), Some(Value::Bool(true))),
             deadline: None,
         };
         let (reply, result) = mpsc::sync_channel(1);
         self.0
-            .send(Command::Notify(active, expire_timeout, reply))
+            .send(Command::Notify(active, request.expire_timeout, reply))
             .map_err(|_| fdo::Error::Failed("Service stopped".into()))?;
         result
             .recv()
             .map_err(|_| fdo::Error::Failed("Service stopped".into()))
     }
-
-    fn close_notification(&self, id: u32) -> fdo::Result<()> {
-        self.0
-            .send(Command::Close(id, 3))
-            .map_err(|_| fdo::Error::Failed("Service stopped".into()))
-    }
-
-    #[zbus(signal)]
-    async fn action_invoked(
-        emitter: &SignalEmitter<'_>,
-        id: u32,
-        action_key: &str,
-    ) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    async fn notification_closed(
-        emitter: &SignalEmitter<'_>,
-        id: u32,
-        reason: u32,
-    ) -> zbus::Result<()>;
 }
 
 pub fn start(channel: UnixDatagram) -> Option<Notifications> {
