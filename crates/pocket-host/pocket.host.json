@@ -1,0 +1,25 @@
+{
+  "format": "pocket-host/2",
+  "id": "winnerboard",
+  "platform": "linux",
+  "form": "window",
+  "cadences": [60],
+  "display": {
+    "logicalViewports": [[1024, 640]],
+    "dynamicViewport": {
+      "min": [320, 240],
+      "max": [1024, 1024],
+      "acceptsFixed": true
+    },
+    "presentations": ["native"],
+    "rasterDensity": 2,
+    "animation": "composited"
+  },
+  "panel": { "primary": [2048, 1280] },
+  "capabilities": [
+    "display.viewport.live",
+    "input.pointer",
+    "input.touch",
+    "text.glyphs.baked"
+  ]
+}

@@ -1,0 +1,16 @@
+[package]
+name = "winnerboard-ink"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+winnerboard-input.workspace = true
+cairo-rs = { version = "0.22", default-features = false, features = ["png"] }
+pangocairo.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smithay-client-toolkit = "0.19.2"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }

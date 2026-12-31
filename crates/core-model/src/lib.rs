@@ -1,0 +1,590 @@
+pub mod agent;
+pub mod components;
+pub mod delta;
+
+use serde::{Deserialize, Serialize};
+
+pub const PROTOCOL_VERSION: u16 = 1;
+pub const MAX_SNAPSHOT_SIZE: usize = 65_536;
+pub const MAX_SHELL_COMMAND_SIZE: usize = 8192;
+pub const MAX_APP_ICONS: usize = 96;
+pub const MAX_CLIPBOARD_BYTES: usize = 8192;
+pub const PREVIEW_SIZE: [u32; 2] = [256, 144];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeatId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DisplayKind {
+    Nested,
+    Virtual,
+    Physical,
+    Remote,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scope {
+    pub session: SessionId,
+    pub display: DisplayId,
+    pub seat: SeatId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Display {
+    pub id: DisplayId,
+    pub kind: DisplayKind,
+    pub size: [i32; 2],
+    pub logical: [i32; 2],
+    pub usable: [i32; 4],
+    pub workspace: WorkspaceId,
+    pub scale: u16,
+    pub rotation: u16,
+    pub refresh: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Seat {
+    pub id: SeatId,
+    pub display: DisplayId,
+    pub focus: Option<WindowId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Window {
+    pub id: WindowId,
+    pub identifier: String,
+    pub app_id: Option<String>,
+    pub desktop_id: Option<String>,
+    pub maximized: bool,
+    pub minimized: bool,
+    pub fullscreen: bool,
+    pub can_maximize: bool,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Workspace {
+    pub id: WorkspaceId,
+    pub name: String,
+    pub layout: Option<Layout>,
+    pub windows: Vec<Window>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Layout {
+    #[default]
+    Floating,
+    Split,
+    Columns,
+    Rows,
+    Tiled,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Page {
+    #[default]
+    Desktop,
+    Home,
+    Launcher,
+    Overview,
+    Desks,
+    Hub,
+    Controls,
+    Notifications,
+    Settings,
+    Pen,
+}
+
+impl Page {
+    pub fn is_panel(self) -> bool {
+        match self {
+            Self::Desktop | Self::Home | Self::Overview => false,
+            Self::Launcher
+            | Self::Desks
+            | Self::Hub
+            | Self::Controls
+            | Self::Notifications
+            | Self::Settings
+            | Self::Pen => true,
+        }
+    }
+
+    pub fn takes_focus(self) -> bool {
+        self.is_panel() || self == Self::Overview
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct App {
+    pub id: String,
+    pub name: String,
+    pub icon: Option<String>,
+    pub keywords: String,
+    pub startup_class: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notice {
+    pub id: u32,
+    pub app: String,
+    pub summary: String,
+    pub body: String,
+    pub actions: Vec<(String, String)>,
+    pub urgency: u8,
+    pub progress: Option<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Document {
+    pub id: u32,
+    pub name: String,
+    pub folder: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Contact {
+    pub id: u32,
+    pub name: String,
+    pub email: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ServiceAccess {
+    Launch,
+    Documents,
+    Contacts,
+    System,
+    Network,
+    Hub,
+    Annotations,
+    Previews,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemStatus {
+    pub wifi: Option<bool>,
+    pub bluetooth: Option<bool>,
+    pub power_saver: Option<bool>,
+    pub suspend: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubData {
+    pub weather: Option<String>,
+    pub devices: Vec<(String, String, bool)>,
+    pub agents: Vec<(String, String, Option<u8>)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Widget {
+    Calendar,
+    Note,
+    Tasks,
+    Recent,
+    Documents,
+    Workspaces,
+    Weather,
+    HomeAssistant,
+    Agents,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeviceMode {
+    #[default]
+    Auto,
+    Compact,
+    Desktop,
+    Paper,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Settings {
+    pub device_mode: DeviceMode,
+    pub use_components: bool,
+    pub vertical: bool,
+    pub grid: u8,
+    pub reduce_motion: bool,
+    pub high_contrast: bool,
+    pub dark: bool,
+    pub large_text: bool,
+    pub auto_lock_minutes: u16,
+    pub touchpad_speed: i16,
+    pub mouse_speed: i16,
+    pub natural_scroll: bool,
+    pub mouse_natural_scroll: bool,
+    pub tap: bool,
+    pub disable_while_typing: bool,
+    pub three_finger_drag: bool,
+    pub pen_only: bool,
+    pub workspace_swipe: bool,
+    pub edge_width: u8,
+    pub overview_delay: u16,
+    pub fullscreen_gestures: bool,
+    pub pin_hub: bool,
+    pub scroll_speed: u16,
+    pub mouse_scroll_speed: u16,
+    pub pinned: Vec<String>,
+    pub recent: Vec<String>,
+    pub note: String,
+    pub tasks: Vec<(String, bool)>,
+    pub widgets: Vec<Widget>,
+    pub wide_widgets: Vec<Widget>,
+    pub restore_session: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            device_mode: DeviceMode::Auto,
+            use_components: true,
+            vertical: false,
+            grid: 0,
+            reduce_motion: false,
+            high_contrast: false,
+            dark: false,
+            large_text: false,
+            auto_lock_minutes: 0,
+            touchpad_speed: 0,
+            mouse_speed: 0,
+            natural_scroll: true,
+            mouse_natural_scroll: false,
+            tap: true,
+            disable_while_typing: true,
+            three_finger_drag: false,
+            pen_only: false,
+            workspace_swipe: false,
+            edge_width: 16,
+            overview_delay: 300,
+            fullscreen_gestures: true,
+            pin_hub: false,
+            scroll_speed: 100,
+            mouse_scroll_speed: 100,
+            pinned: Vec::new(),
+            recent: Vec::new(),
+            note: String::new(),
+            tasks: Vec::new(),
+            widgets: vec![
+                Widget::Calendar,
+                Widget::Note,
+                Widget::Tasks,
+                Widget::Recent,
+                Widget::Documents,
+                Widget::Workspaces,
+                Widget::Weather,
+                Widget::HomeAssistant,
+                Widget::Agents,
+            ],
+            wide_widgets: vec![Widget::Tasks],
+            restore_session: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentInfo {
+    pub id: u32,
+    pub pid: u32,
+    pub allowed: bool,
+    pub permissions: Vec<agent::AgentPermission>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppPage {
+    pub query: String,
+    pub index: usize,
+    pub pages: usize,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Desktop {
+    pub agent: Option<AgentInfo>,
+    pub agent_tasks: Vec<(String, String, Option<u8>)>,
+    pub agent_commands: Vec<(String, String)>,
+    pub components: Vec<components::Component>,
+    pub components_available: bool,
+    pub can_annotate: bool,
+    pub annotation_request: Option<u32>,
+    pub keyboard_height: i32,
+    pub page: Page,
+    pub previews: bool,
+    pub settings: Settings,
+    pub apps: Vec<App>,
+    pub app_page: Option<AppPage>,
+    pub notifications: Vec<Notice>,
+    pub notifications_available: bool,
+    pub battery: Option<u8>,
+    pub charging: bool,
+    pub temperature: Option<i16>,
+    pub constrained: bool,
+    pub connection: Option<String>,
+    pub volume: Option<u8>,
+    pub muted: bool,
+    pub brightness: Option<u8>,
+    pub sharing: bool,
+    pub can_lock: bool,
+    pub can_control_system: bool,
+    pub can_launch: bool,
+    pub can_search_contacts: bool,
+    pub can_network: bool,
+    pub can_search_files: bool,
+    pub hub_available: bool,
+    pub hub_width: i32,
+    pub can_pin_hub: bool,
+    pub hub: HubData,
+    pub system: SystemStatus,
+    pub documents: Vec<Document>,
+    pub contacts: Vec<Contact>,
+    pub query: String,
+    pub remote_control: bool,
+    pub rdp_session: bool,
+    pub clipboard_available: bool,
+    pub clipboard_service: bool,
+    pub can_drag_three: bool,
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    pub id: SessionId,
+    pub displays: Vec<Display>,
+    pub seats: Vec<Seat>,
+    pub workspaces: Vec<Workspace>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub version: u16,
+    pub sequence: u64,
+    pub reload: bool,
+    pub scope: Scope,
+    pub session: Session,
+    pub desktop: Desktop,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Command<A = Action> {
+    pub version: u16,
+    pub scope: Scope,
+    pub action: A,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum Action {
+    ActivateWorkspace(WorkspaceId),
+    CreateDesk(String),
+    RenameDesk {
+        id: WorkspaceId,
+        name: String,
+    },
+    ReorderDesk {
+        id: WorkspaceId,
+        index: usize,
+    },
+    RemoveDesk(WorkspaceId),
+    UndoLayout,
+    CreateDisplay {
+        workspace: WorkspaceId,
+        size: [i32; 2],
+    },
+    RemoveDisplay(DisplayId),
+    SetDisplay {
+        id: DisplayId,
+        size: [i32; 2],
+        scale: u16,
+        rotation: u16,
+        refresh: Option<i32>,
+    },
+    AssignDisplay {
+        id: DisplayId,
+        workspace: WorkspaceId,
+    },
+    FocusWindow(WindowId),
+    ShelfWindow(WindowId),
+    ToggleMaximize(WindowId),
+    ExitFullscreen(WindowId),
+    CloseWindow(WindowId),
+    MoveWindow {
+        window: WindowId,
+        workspace: WorkspaceId,
+    },
+    SetLayout {
+        workspace: WorkspaceId,
+        layout: Layout,
+    },
+    ShowPage(Page),
+    PanelBounds {
+        page: Page,
+        /// Logical output coordinates: x, y, width, height.
+        rect: [i32; 4],
+        radius: i32,
+    },
+    Launch(String),
+    BrowseApps {
+        query: String,
+        index: usize,
+    },
+    Search(String),
+    OpenDocument(u32),
+    Compose(u32),
+    RevokeAccess(ServiceAccess),
+    RefreshHub,
+    ToggleDevice(usize),
+    ReorderPin {
+        id: String,
+        index: usize,
+    },
+    SetPinned {
+        id: String,
+        pinned: bool,
+    },
+    SetVertical(bool),
+    SetGrid(u8),
+    ReduceMotion(bool),
+    HighContrast(bool),
+    Dark(bool),
+    LargeText(bool),
+    AutoLockMinutes(u16),
+    TouchpadSpeed(i16),
+    MouseSpeed(i16),
+    NaturalScroll(bool),
+    MouseNaturalScroll(bool),
+    Tap(bool),
+    DisableWhileTyping(bool),
+    ThreeFingerDrag(bool),
+    PenOnly(bool),
+    WorkspaceSwipe(bool),
+    EdgeWidth(u8),
+    OverviewDelay(u16),
+    FullscreenGestures(bool),
+    ResetGestures,
+    PinHub(bool),
+    ScrollSpeed(u16),
+    MouseScrollSpeed(u16),
+    RestoreSession(bool),
+    SetDeviceMode(DeviceMode),
+    UseComponents(bool),
+    Annotate {
+        select: bool,
+    },
+    AcceptAgent(u32),
+    RevokeAgent(u32),
+    InvokeAgent {
+        connection: u32,
+        id: String,
+    },
+    Lock,
+    EndSession,
+    RecoverShell,
+    RevokeClipboardService,
+    SetWifi(bool),
+    SetBluetooth(bool),
+    SetPowerSaver(bool),
+    Suspend,
+    SetVolume(u8),
+    SetMuted(bool),
+    SetBrightness(u8),
+    SaveNote(String),
+    AddTask(String),
+    ToggleTask(usize),
+    RemoveTask(usize),
+    SetWidget {
+        widget: Widget,
+        index: Option<usize>,
+    },
+    WideWidget {
+        widget: Widget,
+        wide: bool,
+    },
+    Dismiss(u32),
+    CopyNotification(u32),
+    NotificationAction {
+        id: u32,
+        key: String,
+    },
+    StopSharing,
+    SendClipboard,
+    ReceiveClipboard,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum RemoteClipboard {
+    Request,
+    Offer(String),
+    Ready,
+    Closed,
+    Received(String),
+    Failed,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub enum RemoteInput {
+    Connected(u32),
+    Disconnected,
+    Resize {
+        width: u32,
+        height: u32,
+    },
+    Key {
+        code: u32,
+        pressed: bool,
+    },
+    Button {
+        code: u32,
+        pressed: bool,
+    },
+    Motion {
+        x: u32,
+        y: u32,
+    },
+    Scroll {
+        x: i32,
+        y: i32,
+    },
+    Touch {
+        id: u32,
+        x: u32,
+        y: u32,
+        down: bool,
+    },
+    TouchCancel,
+    TouchFrame,
+    Pen {
+        id: u8,
+        x: u32,
+        y: u32,
+        down: bool,
+        pressure: Option<u16>,
+        tilt: Option<[i16; 2]>,
+        rotation: Option<u16>,
+        eraser: bool,
+        barrel: bool,
+    },
+    PenOut(u8),
+}

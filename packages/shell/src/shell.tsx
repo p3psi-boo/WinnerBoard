@@ -1,0 +1,423 @@
+import { For, Match, Show, Switch, createEffect, createMemo, createSignal, untrack, type Component } from "solid-js";
+import { Image, Text, View, useViewport } from "@pocketjs/framework/solid/components";
+import {
+  accent, activeDisplay, activeWorkspace, attachShell, clock, desktop, displays, focusedWindow, onShellGesture, request, shelfPosition,
+  showPage, theme, widgetEntries, workspaces, type Page,
+} from "@winnerboard/sdk";
+import { AppIcon, Icon, TouchButton, touchStyle } from "@winnerboard/ui";
+import { type Area, Controls, Desks, Hub, Launcher, Notifications, PenTools, Settings, WidgetCard, WindowList, appKey, clip, launcherHeight, noticeCount, overviewGrid, showGroup } from "@winnerboard/widgets";
+
+const panels = {
+  launcher: { title: "Launcher", width: 516, height: 496 },
+  overview: { title: "Overview", width: 880, height: 640 },
+  notifications: { title: "Notifications", width: 392, height: 372 },
+  hub: { title: "Personal Hub", width: 648, height: 690 },
+  controls: { title: "Quick settings", width: 360, height: 552 },
+  pen: { title: "Pen tools", width: 328, height: 360 },
+  settings: { title: "Settings", width: 482, height: 568 },
+  desks: { title: "Desks", width: 414, height: 498 },
+};
+
+function time() {
+  return String(clock().getHours()).padStart(2, "0") + ":" + String(clock().getMinutes()).padStart(2, "0");
+}
+
+function date() {
+  const weekday = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+  const month = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+  return weekday[clock().getDay()] + ", " + month[clock().getMonth()] + " " + clock().getDate();
+}
+
+function toggle(page: Page) {
+  showPage(desktop()?.page === page ? "desktop" : page);
+}
+
+export type Task = { id: string; name: string; windows: number[] };
+
+function deskTasks(): Task[] {
+  const state = desktop();
+  if (!state) return [];
+  const running = new Map<string, Task>();
+  const spaces = workspaces().filter(w => !displays().some(d => d.workspace === w.id && d.id !== activeDisplay()?.id))
+    .sort((a, b) => Number(b.id === activeWorkspace()?.id) - Number(a.id === activeWorkspace()?.id));
+  for (const workspace of spaces) {
+    for (const window of workspace.windows) {
+      const id = appKey(window);
+      const entry = running.get(id);
+      if (entry) entry.windows.push(window.id);
+      else running.set(id, { id, name: window.title, windows: [window.id] });
+    }
+  }
+  const entries = state.settings.pinned.flatMap(id => {
+    const app = state.apps.find(a => a.id === id);
+    if (!app) return [];
+    const windows = running.get(id)?.windows ?? [];
+    running.delete(id);
+    return [{ id, name: app.name, windows }];
+  });
+  return [...entries, ...running.values()];
+}
+
+function openTask(task: Task) {
+  if (task.windows.length > 1) showGroup(task.id);
+  else if (task.windows.length) request({ shelfWindow: task.windows[0] });
+  else request({ launch: task.id });
+}
+
+function Wallpaper(props: { tasks: Task[]; hubWidth: number }) {
+  const viewport = useViewport();
+  const width = () => Math.max(viewport().w, Math.round(viewport().h * 1.38));
+  const tall = () => viewport().w < viewport().h;
+  const dark = () => desktop()?.settings.dark;
+  const shortcuts = createMemo(() => {
+    const state = desktop();
+    if (!state || (state.page !== "home" && (state.page !== "desktop"
+      || activeWorkspace()?.windows.some(window => !window.minimized)))) return [];
+    const tasks = props.tasks.slice();
+    for (const id of [...state.settings.recent, "winnerboard-ink"]) {
+      const app = state.apps.find(app => app.id === id);
+      if (app && !tasks.some(task => task.id === id)) tasks.push({ id, name: app.name, windows: [] });
+    }
+    const available = viewport().w * 0.86 - (state.page === "desktop" ? props.hubWidth : 0);
+    return tasks.slice(0, Math.min(6, Math.floor((available + 8) / 96)));
+  });
+  const rows = () => Math.floor((viewport().h - 244) / 84);
+  const cards = createMemo(() => widgetEntries("home").slice(0,
+    shortcuts().length && rows() > 1 ? rows() - 1 : rows()));
+  return (
+    <View class={dark() ? "absolute top-0 left-0 w-full h-full overflow-hidden bg-slate-950" : "absolute top-0 left-0 w-full h-full overflow-hidden bg-white"}>
+      <Show when={!desktop()?.settings.highContrast && !dark()}>
+        <Image src="lake.png" class="absolute top-0 left-0"
+          style={{ width: width(), height: viewport().h, translateX: Math.round((viewport().w - width()) * 0.64) }} />
+      </Show>
+      <Show when={viewport().h >= 366 && (desktop()?.page === "home" ||
+        (desktop()?.page === "desktop" && (activeWorkspace()?.layout != null ||
+          !activeWorkspace()?.windows.some(window => !window.minimized))))}>
+        <View class="absolute left-0 top-0 flex-col items-start" style={{
+          translateX: Math.round(viewport().w * 0.07), translateY: Math.round(viewport().h * (tall() ? 0.046 : 0.08)),
+        }}>
+          <Text class={dark() ? "text-5xl text-white" : viewport().h < 512 ? "text-4xl text-slate-900" : "text-5xl text-slate-900"}>{time()}</Text>
+          <Text class={dark() ? "text-base text-white pl-1" : "text-base text-slate-800 pl-1"}>{date()}</Text>
+          <View class="flex-col mt-4 gap-2">
+            <For each={cards()}>
+              {entry => <WidgetCard entry={entry} width={Math.min(292, Math.floor(viewport().w * 0.86))} height={76} />}
+            </For>
+          </View>
+        </View>
+        <Show when={shortcuts().length && cards().length < rows()}>
+          <View class="absolute left-0 bottom-24 flex-row gap-2" style={{ translateX: Math.round(viewport().w * 0.07) }}>
+            <For each={shortcuts()}>
+              {task => (
+                <View focusable onPress={() => openTask(task)}
+                  class={dark() ? "flex-col items-center justify-center gap-1 bg-slate-800 active:bg-slate-700"
+                    : "flex-col items-center justify-center gap-1 bg-slate-50 active:bg-teal-100"}
+                  style={{ width: 88, height: 76, radius: theme()?.cornerRadius ?? 16 }}>
+                  <AppIcon id={task.id} name={task.name} size={42} />
+                  <Text class={dark()
+                    ? desktop()?.settings.largeText ? "text-base text-white" : "text-sm text-white"
+                    : desktop()?.settings.largeText ? "text-base text-slate-900" : "text-sm text-slate-900"}>
+                    {clip(task.name, 78, desktop()?.settings.largeText ? "text-base" : "text-sm")}
+                  </Text>
+                </View>
+              )}
+            </For>
+          </View>
+        </Show>
+      </Show>
+    </View>
+  );
+}
+
+function Shelf(props: { tasks: Task[] }) {
+  const viewport = useViewport();
+  const dark = () => desktop()?.settings.dark;
+  const wide = () => viewport().w >= 680;
+  const sharing = () => desktop()?.sharing;
+  const desk = () => viewport().w >= (sharing() ? 602 : 432);
+  const network = () => desktop()?.connection;
+  const left = () => (wide() ? 182 : desk() ? 100 : 48) + (sharing() ? wide() ? 114 : 58 : 0);
+  const tray = () => wide() ? 182 : 122;
+  const shelfWidgets = createMemo(() => widgetEntries("shelf").slice(0,
+    Math.max(0, Math.floor((viewport().w - 36 - left() - tray() - 208) / 104))));
+  const right = () => tray() + shelfWidgets().length * 104;
+  const slots = () => Math.max(1, Math.floor((viewport().w - 36 - left() - right()) / 52));
+  const tasks = createMemo(() => {
+    const tasks = props.tasks.slice();
+    const available = slots() - 1;
+    if (tasks.length > available) {
+      const focus = focusedWindow();
+      tasks.sort((a, b) => Number(b.windows.some(id => id === focus)) - Number(a.windows.some(id => id === focus)));
+    }
+    return tasks.slice(0, available);
+  });
+  const extras = () => Math.min(3, slots() - tasks().length);
+  const [drag, setDrag] = createSignal<{ id: string; target: number }>();
+  let pressed: string | undefined;
+  const itemAt = (x: number) => {
+    const start = (viewport().w + left() - right() - (tasks().length + extras()) * 52 + 4) / 2;
+    return Math.floor((x - start + 2) / 52);
+  };
+  onShellGesture((kind, x, y) => {
+    const pins = desktop()?.settings.pinned ?? [];
+    if (kind === "down") {
+      const item = tasks()[itemAt(x)];
+      pressed = y >= viewport().h - 68 && y < viewport().h - 12 && item && pins.includes(item.id) ? item.id : undefined;
+      return pressed != null;
+    }
+    if (!pressed) return false;
+    const target = y >= viewport().h - 80 ? pins.indexOf(tasks()[itemAt(x)]?.id) : -1;
+    if (kind === "drag") setDrag({ id: pressed, target });
+    if (kind === "cancel" || kind === "drop") {
+      if (kind === "drop" && target >= 0 && pins[target] !== pressed) request({ reorderPin: { id: pressed, index: target } });
+      setDrag(undefined);
+      pressed = undefined;
+    }
+    return true;
+  });
+  const hot = (page: Page) => desktop()?.page === page;
+  return (
+    <View class="absolute left-0 bottom-2 w-full flex-row justify-center">
+      <View class={dark()
+        ? "h-16 flex-row items-center justify-between px-2 bg-slate-800"
+        : desktop()?.settings.highContrast
+        ? "h-16 flex-row items-center justify-between px-2 bg-white border-2 border-slate-950"
+        : "h-16 flex-row items-center justify-between px-2 bg-slate-50 shadow-lg"}
+        style={{ width: viewport().w - 24, radius: theme()?.cornerRadius ?? 24 }}>
+        <View class="flex-row items-center" style={{ width: left() }}>
+          <View focusable onPress={() => toggle("launcher")} style={touchStyle()} class={hot("launcher")
+            ? accent() === "amber" ? "w-12 items-center justify-center bg-amber-200"
+              : accent() === "indigo" ? "w-12 items-center justify-center bg-indigo-200"
+              : "w-12 items-center justify-center bg-teal-200"
+            : "w-12 items-center justify-center hover:bg-teal-100 active:bg-teal-200"}>
+            <Icon name="apps" size={42} />
+          </View>
+          <Show when={desk()}>
+            <View focusable onPress={() => toggle("desks")} style={touchStyle()} class={hot("desks")
+              ? "flex-row px-3 gap-1 items-center bg-teal-100"
+              : dark() ? "flex-row px-3 gap-1 items-center bg-slate-200 active:bg-teal-100"
+              : "flex-row px-3 gap-1 items-center hover:bg-slate-200 active:bg-teal-100"}>
+              <Icon name="workspace" size={22} />
+              <Show when={wide()}>
+                <Text class="text-sm font-bold text-slate-800">{clip(activeWorkspace()?.name ?? "", 72)}</Text>
+                <Icon name="expand" size={15} />
+              </Show>
+              <View class="absolute bottom-1 left-0 rounded-sm bg-teal-700" style={{ width: 9, height: 3, translateX: 13 + shelfPosition() * Math.min(12, (wide() ? 124 : 18) / Math.max(1, workspaces().length - 1)) }} />
+            </View>
+          </Show>
+          <Show when={sharing()}>
+            <View focusable onPress={() => request("stopSharing")} style={touchStyle()} class="px-3 flex-row items-center bg-red-700 active:bg-red-900">
+              <Text class="text-sm font-bold text-white">{desktop()?.rdpSession ? wide() ? "Disconnect" : "Exit" : wide() ? "Stop sharing" : "Stop"}</Text>
+            </View>
+          </Show>
+        </View>
+        <View class="flex-row items-center gap-1">
+          <For each={tasks()}>
+            {task => (
+              <View focusable onPress={() => openTask(task)}
+                style={{ radius: theme()?.cornerRadius ?? 24 }}
+                class={drag() && (desktop()?.settings.pinned[drag()!.target] === task.id || drag()!.id === task.id)
+                  ? "w-12 h-14 items-center justify-center bg-teal-200"
+                  : "w-12 h-14 items-center justify-center hover:bg-slate-200 active:bg-teal-100"}>
+                <AppIcon id={task.id} name={task.name} size={42} />
+                <Show when={task.windows.length}>
+                  <View class={dark() ? "absolute bottom-0 rounded-sm bg-teal-200" : "absolute bottom-0 rounded-sm bg-teal-800"} style={{ height: 4, width: task.windows.some(id => id === focusedWindow()) ? 22 : task.windows.length > 1 ? 12 : 5 }} />
+                </Show>
+              </View>
+            )}
+          </For>
+          <For each={["hub", "overview", "controls"] as const}>
+            {page => (
+              <Show when={page === "overview" || extras() >= (page === "hub" ? 2 : 3)}>
+                <View focusable onPress={() => toggle(page)} style={touchStyle()}
+                  class={hot(page)
+                    ? "w-12 items-center justify-center bg-teal-200"
+                    : "w-12 items-center justify-center hover:bg-slate-200 active:bg-teal-100"}>
+                  <Icon name={page} size={42} />
+                </View>
+              </Show>
+            )}
+          </For>
+        </View>
+        <View class="flex-row items-center justify-end" style={{ width: right() }}>
+          <For each={shelfWidgets()}>
+            {entry => (
+              <View class="flex-col justify-center items-center" style={{ width: 104 }}>
+                <Text class={dark() ? "text-xs text-slate-200" : "text-xs text-slate-700"}>{clip(entry.title, 96)}</Text>
+                <Text class={dark() ? "text-sm font-bold text-white" : "text-sm font-bold text-slate-900"}>{clip(entry.value, 96)}</Text>
+              </View>
+            )}
+          </For>
+          <View focusable onPress={() => toggle("notifications")} style={touchStyle()} class={hot("notifications")
+            ? "w-12 bg-teal-100 items-center justify-center"
+            : "w-12 hover:bg-slate-200 active:bg-teal-100 items-center justify-center"}>
+            <Icon name={dark() && !hot("notifications") ? "notifications" : "bell"} size={dark() && !hot("notifications") ? 32 : 24} />
+            <Show when={noticeCount()}>
+              <View class="absolute top-0 right-0 w-5 h-5 items-center justify-center bg-teal-800 rounded-full">
+                <Text class="text-xs font-bold text-white">{noticeCount()}</Text>
+              </View>
+            </Show>
+          </View>
+          <View focusable onPress={() => toggle("controls")} style={touchStyle()}
+            class={hot("controls")
+              ? "flex-row items-center justify-center gap-2 px-3 bg-teal-200"
+              : "flex-row items-center justify-center gap-2 px-3 bg-slate-200 active:bg-teal-100"}>
+            <Show when={wide() && network()}>
+              <Icon name={network() === "Wi-Fi" ? "wifi" : network() === "Ethernet" ? "ethernet" : "offline"} size={20} />
+            </Show>
+            <Show when={wide() && desktop()?.battery != null}>
+              <Text class="text-xs text-slate-900">{(desktop()?.charging ? "+" : "") + desktop()?.battery + "%"}</Text>
+            </Show>
+            <Text class="text-sm font-bold text-slate-900">{time()}</Text>
+          </View>
+        </View>
+      </View>
+    </View>
+  );
+}
+
+export type { Area };
+
+export type ShellSlots = {
+  home?: Component<{ tasks: Task[]; hubWidth: number }>;
+  shelf?: Component<{ tasks: Task[] }>;
+  hub?: Component<Area & { pinned: boolean }>;
+} & Partial<Record<Exclude<keyof typeof panels, "hub">, Component<Area>>>;
+
+export function Shell(props: { slots?: ShellSlots } = {}) {
+  attachShell();
+  const slots = props.slots;
+  const HomeSlot = slots?.home ?? Wallpaper;
+  const ShelfSlot = slots?.shelf ?? Shelf;
+  const LauncherSlot = slots?.launcher ?? Launcher;
+  const OverviewSlot = slots?.overview ?? WindowList;
+  const NotificationsSlot = slots?.notifications ?? Notifications;
+  const HubSlot = slots?.hub ?? Hub;
+  const DesksSlot = slots?.desks ?? Desks;
+  const SettingsSlot = slots?.settings ?? Settings;
+  const ControlsSlot = slots?.controls ?? Controls;
+  const PenSlot = slots?.pen ?? PenTools;
+  const tasks = createMemo(deskTasks);
+  const viewport = useViewport();
+  const page = createMemo(() => desktop()?.page ?? "desktop");
+  const keyboard = () => Math.ceil((desktop()?.keyboardHeight ?? 0) * viewport().h / (activeDisplay()?.usable[3] || viewport().h));
+  const shelf = () => !keyboard() && (viewport().h >= 324 || page() === "desktop" || page() === "home");
+  const outputWidth = createMemo(() => activeDisplay()?.usable[2]);
+  const hubWidth = createMemo(() => Math.floor((desktop()?.hubWidth ?? 0) * viewport().w / (outputWidth() || viewport().w)));
+  const panelPage = createMemo(() => page() === "desktop" && hubWidth() > 0 ? "hub" : page());
+  const panelWidth = createMemo(() => {
+    const name = panelPage();
+    if (name === "desktop" || name === "home") return 0;
+    if (name === "hub" && hubWidth() > 0) return hubWidth() - 24;
+    const width = name === "overview" && !slots?.overview && desktop()?.previews
+      ? Math.max(540, 32 + 280 * workspaces().reduce((n, w) => n + w.windows.length, 0))
+      : panels[name].width;
+    return Math.min(width, panels[name].width, viewport().w - 24);
+  });
+  const content = createMemo(() => {
+    const name = panelPage();
+    if (name === "desktop" || name === "home" || slots?.[name]) return;
+    switch (name) {
+      case "launcher": return 24 + launcherHeight(panelWidth() - 32);
+      case "overview": return 80 + overviewGrid(panelWidth() - 32).height;
+      case "controls": {
+        const state = desktop()!;
+        const count = 1 + Number(state.canAnnotate)
+          + Number(state.settings.deviceMode !== "paper" && !state.components.some(c => c.entry.mount === "theme"))
+          + Number(state.sharing) + (state.sharing && state.clipboardAvailable ? 2 : 0)
+          + Number(state.volume != null) + Number(state.brightness != null)
+          + Number(state.canLock) + (state.canControlSystem ? Number(state.system.wifi != null)
+            + Number(state.system.bluetooth != null) + Number(state.system.powerSaver != null) + Number(state.canLock && state.system.suspend) : 0);
+        return 132 + count * (state.settings.largeText ? 68 : 56);
+      }
+      case "pen": return 80 + (desktop()?.canAnnotate ? 4 : 2) * (desktop()?.settings.largeText ? 68 : 56);
+      case "notifications": return 80 + Math.max(150, noticeCount() * 96);
+      case "desks": return 184 + workspaces().length * 68;
+    }
+  });
+  const panel = createMemo(() => {
+    const name = panelPage();
+    if (name === "desktop" || name === "home") return;
+    const { w } = viewport();
+    const h = viewport().h - keyboard();
+    const spec = panels[name];
+    const width = panelWidth();
+    const pinned = name === "hub" && hubWidth() > 0;
+    const available = h - (shelf() ? 96 : 24);
+    const height = pinned ? available : Math.min(spec.height, content() ?? spec.height, available);
+    const x = name === "overview" || name === "settings" ? Math.floor((w - width) / 2)
+      : pinned || name === "controls" || name === "notifications" ? w - width - 12 : 12;
+    const y = name === "overview" || name === "settings" ? Math.floor((h - (shelf() ? 72 : 0) - height) / 2) : h - height - (shelf() ? 84 : 12);
+    const titleHeight = name === "launcher" ? 0 : 56;
+    return { name, pinned, x, y, width, height, radius: theme()?.cornerRadius ?? 24, title: spec.title,
+      area: { left: x + 16, top: y + 12 + titleHeight, width: width - 32, height: height - 24 - titleHeight } };
+  });
+  const outputHeight = createMemo(() => activeDisplay()?.usable[3]);
+  createEffect(() => {
+    const p = panel();
+    if (!p || p.pinned || p.name === "overview") return;
+    const sx = (outputWidth() ?? viewport().w) / viewport().w;
+    const sy = (outputHeight() ?? viewport().h) / viewport().h;
+    const x = Math.floor(p.x * sx);
+    const y = Math.floor(p.y * sy);
+    untrack(() => request({ panelBounds: { page: p.name, radius: Math.round(p.radius * Math.min(sx, sy)), rect: [
+      x, y, Math.ceil((p.x + p.width) * sx) - x, Math.ceil((p.y + p.height) * sy) - y,
+    ] } }));
+  });
+  return (
+    <View class="w-full h-full overflow-hidden">
+      <HomeSlot tasks={tasks()} hubWidth={hubWidth()} />
+      <Show when={desktop()}>
+        <Show when={panel()}>
+          {p => (
+            <>
+              <Show when={!p().pinned}>
+                <View class="absolute left-0 top-0 w-full h-full" focusable onPress={() => showPage("desktop")} />
+              </Show>
+              <View class={desktop()?.settings.dark
+                ? "absolute left-0 top-0 flex-col bg-slate-900 px-4 py-3 shadow-lg"
+                : desktop()?.settings.highContrast
+                ? "absolute left-0 top-0 flex-col bg-white px-4 py-3 border-2 border-slate-950"
+                : "absolute left-0 top-0 flex-col bg-slate-100 px-4 py-3 shadow-lg"}
+                style={{ translateX: p().x, translateY: p().y, width: p().width, height: p().height, radius: p().radius }}>
+                <Show when={page() !== "launcher"}>
+                  <View class="w-full h-14 flex-row items-center justify-between pl-2">
+                    <Text class={desktop()?.settings.dark ? "text-xl font-bold text-white" : "text-xl font-bold text-slate-900"}>{p().title}</Text>
+                    <View class="flex-row items-center">
+                      <Show when={p().name === "hub" && (p().pinned || desktop()?.canPinHub)}>
+                        <TouchButton selected label={p().pinned ? "Unpin" : "Pin"} onPress={() => {
+                          request({ pinHub: !p().pinned });
+                          if (page() === "hub") showPage("desktop");
+                        }} />
+                      </Show>
+                      <Show when={!p().pinned}>
+                        <View focusable onPress={() => showPage("desktop")} class="w-12 h-12 items-center justify-center rounded-full bg-slate-100 hover:bg-white active:bg-slate-200">
+                          <Icon name="close" size={22} />
+                        </View>
+                      </Show>
+                    </View>
+                  </View>
+                </Show>
+                <Switch>
+                  <Match when={page() === "launcher"}><LauncherSlot {...p().area} /></Match>
+                  <Match when={page() === "overview"}><OverviewSlot {...p().area} /></Match>
+                  <Match when={page() === "notifications"}><NotificationsSlot {...p().area} /></Match>
+                  <Match when={p().name === "hub"}><HubSlot {...p().area} pinned={p().pinned} /></Match>
+                  <Match when={page() === "desks"}><DesksSlot {...p().area} /></Match>
+                  <Match when={page() === "settings"}><SettingsSlot {...p().area} /></Match>
+                  <Match when={page() === "controls"}><ControlsSlot {...p().area} /></Match>
+                  <Match when={page() === "pen"}><PenSlot {...p().area} /></Match>
+                </Switch>
+              </View>
+            </>
+          )}
+        </Show>
+        <Show when={desktop()?.message}>
+          <View class="absolute top-3 left-3 bg-white rounded-[16] px-4 py-3">
+            <Text class="text-sm text-slate-900">{desktop()?.message}</Text>
+          </View>
+        </Show>
+        <Show when={shelf()}><ShelfSlot tasks={tasks()} /></Show>
+      </Show>
+    </View>
+  );
+}

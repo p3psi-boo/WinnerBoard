@@ -1,0 +1,25 @@
+{
+  "name": "winnerboard",
+  "private": true,
+  "type": "module",
+  "workspaces": ["packages/*"],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "host:export": "pocket host export --config packages/shell/pocket.host.config.ts --out packages/shell/.pocket/host",
+    "host:update": "bun run host:export && cp packages/shell/.pocket/host/pocket_profile.rs crates/pocket-host/pocket_profile.rs",
+    "host:check": "bun run host:export && cmp crates/pocket-host/pocket_profile.rs packages/shell/.pocket/host/pocket_profile.rs",
+    "build:shell": "bun run host:check && pocket compile --config packages/shell/pocket.host.config.ts",
+    "build:custom": "bun run host:check && bun packages/shell/build.ts",
+    "build": "bun run build:shell && cargo build --workspace",
+    "preview:phone": "WINNERBOARD_PREVIEW=phone pocket dev --config packages/shell/pocket.host.config.ts",
+    "preview:tablet": "WINNERBOARD_PREVIEW=tablet pocket dev --config packages/shell/pocket.host.config.ts",
+    "preview:desktop": "WINNERBOARD_PREVIEW=desktop pocket dev --config packages/shell/pocket.host.config.ts",
+    "dev": "bun run build && target/debug/winnerboard --shell packages/shell/dist/shell.pkb --allow-launch --watch-shell"
+  },
+  "devDependencies": {
+    "@pocketjs/cli": "0.18.0",
+    "@pocketjs/framework": "0.18.0",
+    "@types/bun": "1.3.14",
+    "typescript": "5.9.3"
+  }
+}

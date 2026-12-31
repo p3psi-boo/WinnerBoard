@@ -1,0 +1,13 @@
+{
+  "name": "@winnerboard/shell",
+  "private": true,
+  "type": "module",
+  "exports": "./src/shell.tsx",
+  "dependencies": {
+    "@pocketjs/framework": "0.18.0",
+    "@winnerboard/sdk": "workspace:*",
+    "@winnerboard/ui": "workspace:*",
+    "@winnerboard/widgets": "workspace:*",
+    "solid-js": "1.9.14"
+  }
+}

@@ -1,0 +1,201 @@
+use std::{
+    net::SocketAddr,
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
+
+use ironrdp_egfx::{
+    pdu::{
+        Avc420Region, CapabilitiesAdvertisePdu, CapabilitiesV10Flags, CapabilitiesV81Flags,
+        CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet,
+    },
+    server::{GraphicsPipelineHandler, GraphicsPipelineServer},
+};
+use ironrdp_server::{
+    BitmapUpdate, DesktopSize, EgfxServerMessage, GfxContext, GfxServerFactory, GfxServerHandle,
+    ServerEvent, ServerEventSender,
+};
+use ironrdp_svc::ChannelFlags;
+use tokio::sync::{Notify, mpsc::UnboundedSender, oneshot};
+
+#[derive(Default)]
+pub(crate) struct Signals {
+    pub(crate) redraw: Notify,
+    pub(crate) sender: OnceLock<UnboundedSender<ServerEvent>>,
+    acknowledged: Notify,
+}
+
+pub(crate) struct Factory(pub(crate) Arc<Signals>);
+
+impl ServerEventSender for Factory {
+    fn set_sender(&mut self, _: UnboundedSender<ServerEvent>) {}
+}
+
+impl GfxServerFactory for Factory {
+    fn build_gfx_handler(&self, _: GfxContext) -> Box<dyn GraphicsPipelineHandler> {
+        Box::new(Self(self.0.clone()))
+    }
+}
+
+impl GraphicsPipelineHandler for Factory {
+    fn capabilities_advertise(&mut self, _: &CapabilitiesAdvertisePdu) {}
+
+    fn on_ready(&mut self, _: &CapabilitySet) {
+        self.0.redraw.notify_one();
+    }
+
+    fn on_frame_ack(&mut self, _: u32, _: u32, _: u32) {
+        self.0.acknowledged.notify_one();
+    }
+
+    // IronRDP only exposes supports_avc420 after the irreversible CapsConfirm.
+    fn accept_capabilities(&mut self, negotiated: &CapabilitySet) -> bool {
+        use CapabilitySet::*;
+        match negotiated {
+            V8 { .. } | V12_1 { .. } | V12_2 { .. } => false,
+            V8_1 { flags } => flags.contains(CapabilitiesV81Flags::AVC420_ENABLED),
+            V10 { flags } | V10_2 { flags } => !flags.contains(CapabilitiesV10Flags::AVC_DISABLED),
+            V10_1 => true,
+            V10_3 { flags } => !flags.contains(CapabilitiesV103Flags::AVC_DISABLED),
+            V10_4 { flags } | V10_5 { flags } | V10_6 { flags } | V10_6Err { flags } => {
+                !flags.contains(CapabilitiesV104Flags::AVC_DISABLED)
+            }
+            V10_7 { flags } => !flags.contains(CapabilitiesV107Flags::AVC_DISABLED),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    Bitmap,
+    Ready,
+    Busy,
+}
+
+pub(crate) struct Pipeline {
+    handle: Option<GfxServerHandle>,
+    surface: Option<u16>,
+    started: Instant,
+    dispatched: Option<oneshot::Receiver<Option<SocketAddr>>>,
+}
+
+impl Pipeline {
+    pub(crate) fn new(handle: Option<GfxServerHandle>, size: DesktopSize) -> Self {
+        if let Some(handle) = &handle
+            && let Ok(mut server) = handle.lock()
+            && !server.is_ready()
+        {
+            server.set_output_dimensions(size.width, size.height);
+        }
+        Self {
+            handle,
+            surface: None,
+            started: Instant::now(),
+            dispatched: None,
+        }
+    }
+
+    pub(crate) fn status(&self) -> Status {
+        let Some(server) = self.handle.as_ref().and_then(|handle| handle.lock().ok()) else {
+            return Status::Bitmap;
+        };
+        self.state(&server)
+    }
+
+    pub(crate) async fn wait_for_capacity(&mut self, signals: &Signals) {
+        if let Some(done) = &mut self.dispatched {
+            let _ = done.await;
+            self.dispatched = None;
+        }
+        while self.status() == Status::Busy {
+            signals.acknowledged.notified().await;
+        }
+    }
+
+    fn state(&self, server: &GraphicsPipelineServer) -> Status {
+        if !server.is_ready() || !server.supports_avc420() || server.channel_id().is_none() {
+            Status::Bitmap
+        } else if server.should_backpressure() {
+            Status::Busy
+        } else {
+            Status::Ready
+        }
+    }
+
+    pub(crate) fn send(
+        &mut self,
+        frame: &BitmapUpdate,
+        h264: Option<&[u8]>,
+        sender: &UnboundedSender<ServerEvent>,
+    ) -> bool {
+        let Some(mut server) = self.handle.as_ref().and_then(|handle| handle.lock().ok()) else {
+            return false;
+        };
+        if self.state(&server) != Status::Ready {
+            return false;
+        }
+        let DesktopSize { width, height } = crate::desktop_size(frame);
+        self.surface = self.surface.filter(|&id| server.get_surface(id).is_some());
+        if server.output_dimensions() != (width, height)
+            || (self.surface.is_none() && server.surface_ids().next().is_some())
+        {
+            server.resize(width, height);
+            self.surface = None;
+        }
+        let surface = match self.surface {
+            Some(id) => id,
+            None => {
+                let Some(id) = server.create_surface(width, height) else {
+                    return false;
+                };
+                self.surface = Some(id);
+                if !server.map_surface_to_output(id, 0, 0) {
+                    return false;
+                }
+                id
+            }
+        };
+        let timestamp = self.started.elapsed().as_millis() as u32;
+        // CapsConfirm is irreversible. If both encoders fail, stay on the negotiated channel.
+        let queued = if let Some(packet) = h264 {
+            let region = Avc420Region::full_frame(width, height, 22);
+            server
+                .try_send_avc420_frame(surface, packet, &[region], timestamp)
+                .is_ok()
+        } else {
+            server
+                .send_uncompressed_frame(surface, &frame.data, width, height, timestamp)
+                .is_some()
+        };
+        if !queued || !flush(&mut server, sender) {
+            return false;
+        }
+
+        // With ACKs suspended IronRDP tracks no frames. Bound the unbounded event
+        // queue with a FIFO dispatch marker, not a transport or decoder ACK.
+        if server.frames_in_flight() == 0 {
+            let (tx, rx) = oneshot::channel();
+            self.dispatched = Some(rx);
+            return sender.send(ServerEvent::GetLocalAddr(tx)).is_ok();
+        }
+        true
+    }
+}
+
+fn flush(server: &mut GraphicsPipelineServer, sender: &UnboundedSender<ServerEvent>) -> bool {
+    let Some(channel) = server.channel_id() else {
+        return false;
+    };
+    let Ok(messages) = ironrdp_dvc::encode_dvc_messages(
+        channel,
+        server.drain_output(),
+        ChannelFlags::SHOW_PROTOCOL,
+    ) else {
+        return false;
+    };
+    sender
+        .send(ServerEvent::Egfx(EgfxServerMessage::SendMessages {
+            messages,
+        }))
+        .is_ok()
+}

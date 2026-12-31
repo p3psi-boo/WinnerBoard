@@ -1,0 +1,26 @@
+[package]
+name = "winnerboard-pocket-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+pangocairo.workspace = true
+winnerboard-core.workspace = true
+winnerboard-input.workspace = true
+winnerboard-motion.workspace = true
+serde_json.workspace = true
+pocketjs-core = "=0.18.0"
+pocket-drivers = "=0.18.0"
+pocket-guest-rquickjs = "=0.18.0"
+pocket-raster = "=0.18.0"
+pocket-render = "=0.18.0"
+pocket-runtime = "=0.18.0"
+rquickjs = "0.14"
+rustix = { version = "1", features = ["fs"] }
+resvg = { version = "0.50", default-features = false }
+tiny-skia = { version = "0.12", default-features = false, features = ["png-format"] }
+smithay-client-toolkit = "0.19.2"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }

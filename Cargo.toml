@@ -1,0 +1,18 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[workspace.dependencies]
+pangocairo = "0.22"
+winnerboard-core = { path = "crates/core-model" }
+winnerboard-motion = { path = "crates/motion" }
+winnerboard-input = { path = "crates/input" }
+winnerboard-session = { path = "crates/session" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

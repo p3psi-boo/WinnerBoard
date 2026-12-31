@@ -1,0 +1,31 @@
+[package]
+name = "winnerboard-rdp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+winnerboard-core.workspace = true
+anyhow = "1"
+ashpd = { version = "0.14.3", features = ["remote_desktop", "screencast"] }
+async-trait = "0.1"
+futures-util = "0.3"
+ironrdp-cliprdr = "0.10"
+ironrdp-core = "0.3.1"
+ironrdp-displaycontrol = "0.12"
+ironrdp-dvc = "0.11"
+ironrdp-egfx = "0.6"
+ironrdp-pdu = "0.12"
+ironrdp-rdpsnd = "0.12"
+ironrdp-server = { version = "0.15", default-features = false, features = ["rustls-aws-lc-rs", "egfx"] }
+ironrdp-svc = "0.11"
+pipewire = { version = "0.10.1", features = ["v0_3_65"] }
+reis = { version = "0.7.1", features = ["tokio"] }
+tokio-rustls = { version = "0.26", default-features = false }
+rustix = { version = "1", features = ["fs", "net", "process"] }
+serde_json.workspace = true
+tokio = { version = "1", features = ["rt", "sync", "macros", "net", "process", "io-util", "time"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+x509-cert = "0.2"
