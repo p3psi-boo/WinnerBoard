@@ -17,24 +17,25 @@ const components: Desktop["components"] = [{
 }];
 let desktop: Desktop = {
   page: "desktop", agent: null, agentTasks: [], agentPrompt: null, agentCommands: [], components, componentsAvailable: true,
-  canAnnotate: false, keyboardHeight: 0, previews: false,
+  canAnnotate: false, captureWindow: null, keyboardHeight: 0, shelfHidden: false, previews: false, switcher: null, snapSuggestion: null,
   apps: [{ id: "preview-files", name: "Files", keywords: "", startupClass: null, icon: null }],
-  appPage: null,
+  appPage: null, frequent: [], folders: [], savedDesks: [],
   settings: {
     deviceMode: "auto", useComponents: true, disabledComponents: [], vertical: false, grid: 4,
     reduceMotion: false, highContrast: false, dark: false, largeText: false,
     autoLockMinutes: 0, touchpadSpeed: 0, mouseSpeed: 0, naturalScroll: true, mouseNaturalScroll: false,
     tap: true, disableWhileTyping: true, threeFingerDrag: false, penOnly: false, workspaceSwipe: false,
-    gestures: DEFAULT_GESTURES, edgeWidth: 16, overviewDelay: 300, fullscreenGestures: true, pinHub: false,
+    gestures: DEFAULT_GESTURES, edgeWidth: 16, overviewDelay: 300, fullscreenGestures: true, pinHub: false, autoHideShelf: false,
     scrollSpeed: 100, mouseScrollSpeed: 100, restoreSession: false, pinned: ["preview-files"], recent: [], note: "", tasks: [],
     widgets: ["calendar", "tasks", "note"], wideWidgets: [],
   },
   notifications: [{ id: 1, app: "WinnerBoard", summary: "Preview ready", body: "", actions: [], urgency: 1, progress: null }],
   notificationsAvailable: true, battery: 82, charging: false, temperature: null, constrained: false, tabletMode: false,
   connection: "Wi-Fi", volume: 50, muted: false, brightness: 75, sharing: false, remoteControl: false, rdpSession: false,
-  clipboardAvailable: false, clipboardService: false, canLock: false, canControlSystem: false, canLaunch: false, canSearchContacts: false,
+  clipboardAvailable: false, clipboardService: false, clipboardHistoryEnabled: false, clipboardHistory: [],
+  canLock: false, canControlSystem: false, canLaunch: false, canSearchContacts: false,
   canNetwork: false, canDragThree: false, pointers: [], canSearchFiles: false,
-  system: { wifi: null, bluetooth: null, powerSaver: null, suspend: false },
+  system: { wifi: null, bluetooth: null, powerSaver: null, suspend: false, networks: [], outputs: [] },
   documents: [], contacts: [], query: "", hubAvailable: false,
   hubWidth: 0, canPinHub: w >= 960 && h >= 480,
   hub: { weather: null, devices: [], agents: [] }, message: null,
@@ -85,7 +86,7 @@ globalThis.__winnerboardCommand = command => {
   else if ("setMuted" in action) desktop = { ...desktop, muted: action.setMuted };
   else if ("setBrightness" in action) desktop = { ...desktop, brightness: action.setBrightness };
   else if ("dark" in action || "highContrast" in action || "largeText" in action || "reduceMotion" in action
-    || "scrollSpeed" in action || "mouseScrollSpeed" in action
+    || "autoHideShelf" in action || "scrollSpeed" in action || "mouseScrollSpeed" in action
     || "gestures" in action || "workspaceSwipe" in action || "edgeWidth" in action || "overviewDelay" in action || "fullscreenGestures" in action) {
     desktop = { ...desktop, settings: { ...desktop.settings, ...action } };
   } else return;

@@ -156,7 +156,7 @@ struct Host {
     size: Option<[u32; 2]>,
     dirty: bool,
     pending: bool,
-    annotation: Option<u32>,
+    frame_request: Option<u32>,
     closed: bool,
     error: Option<Box<dyn std::error::Error>>,
 }
@@ -295,7 +295,7 @@ fn main() -> Result<()> {
         size: None,
         dirty: false,
         pending: false,
-        annotation: None,
+        frame_request: None,
         closed: false,
         error: None,
     };
@@ -347,7 +347,7 @@ fn main() -> Result<()> {
                 host.pinch_center = None;
                 host.pen_contact = false;
                 host.fingers.clear();
-                host.annotation = None;
+                host.frame_request = None;
                 if let Some(gpu) = &mut host.gpu {
                     gpu.clear_resources();
                 }
@@ -456,10 +456,10 @@ fn main() -> Result<()> {
                 density,
             )?);
             let surface = host.layer.wl_surface();
-            host.annotation = host.shell.annotation_request();
+            host.frame_request = host.shell.frame_request();
             if damage.is_empty() {
                 host.back = Some((buffer, damage));
-                if !animating && host.annotation.is_none() {
+                if !animating && host.frame_request.is_none() {
                     continue;
                 }
             } else {
@@ -691,8 +691,8 @@ impl LayerShellHandler for Host {
 impl CompositorHandler for Host {
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: u32) {
         self.pending = false;
-        if let Some(id) = self.annotation.take()
-            && let Err(error) = self.shell.annotation_ready(id)
+        if let Some(id) = self.frame_request.take()
+            && let Err(error) = self.shell.frame_ready(id)
         {
             self.error = Some(error);
         }
@@ -915,6 +915,7 @@ impl KeyboardHandler for Host {
         let key = match event.keysym {
             Keysym::Return | Keysym::KP_Enter if !modifiers.shift => "Enter",
             Keysym::BackSpace if !modifiers.shift => "Backspace",
+            Keysym::Delete | Keysym::KP_Delete if !modifiers.shift => "Delete",
             Keysym::Tab | Keysym::KP_Tab if !modifiers.shift => "Tab",
             Keysym::ISO_Left_Tab | Keysym::Tab | Keysym::KP_Tab if modifiers.shift => "Backtab",
             Keysym::Left | Keysym::KP_Left if !modifiers.shift => "ArrowLeft",

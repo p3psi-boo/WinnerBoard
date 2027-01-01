@@ -4,7 +4,8 @@ export const AGENT_PERMISSIONS = ["status", "desks", "windows", "display", "task
 export type AgentPermission = typeof AGENT_PERMISSIONS[number];
 
 export type Layout = "floating" | "split" | "columns" | "rows" | "tiled";
-export type Page = "desktop" | "home" | "launcher" | "overview" | "hub" | "controls" | "notifications" | "desks" | "settings" | "pen";
+export type Page = "desktop" | "home" | "launcher" | "shelfMenu" | "clipboard" | "files" | "shortcuts" | "capture"
+  | "overview" | "hub" | "controls" | "notifications" | "desks" | "settings" | "pen";
 export type Widget = "calendar" | "tasks" | "note" | "recent" | "documents" | "workspaces" | "weather" | "homeAssistant" | "agents";
 
 export interface Display {
@@ -30,6 +31,8 @@ export interface Window {
   readonly minimized: boolean;
   readonly fullscreen: boolean;
   readonly canMaximize: boolean;
+  readonly partner?: number;
+  readonly bounds?: readonly [x: number, y: number, width: number, height: number];
 }
 
 export type WindowPreview = readonly [
@@ -177,6 +180,8 @@ export const DEFAULT_GESTURES: GestureBindings = {
 export interface Desktop {
   readonly pointers: readonly PointerInfo[];
   readonly page: Page;
+  readonly switcher: readonly [windows: number[], selected: number] | null;
+  readonly snapSuggestion: readonly [anchor: number, right: boolean, candidates: number[]] | null;
   readonly agent: { id: number; pid: number; allowed: boolean; permissions: readonly AgentPermission[] } | null;
   readonly agentTasks: readonly [string, string, number | null][];
   readonly agentPrompt: { readonly id: number; readonly prompt: string } | null;
@@ -184,9 +189,14 @@ export interface Desktop {
   readonly components: readonly Component[];
   readonly componentsAvailable: boolean;
   readonly canAnnotate: boolean;
+  readonly captureWindow: number | null;
   readonly keyboardHeight: number;
+  readonly shelfHidden: boolean;
   readonly previews: boolean;
   readonly apps: readonly App[];
+  readonly frequent: readonly string[];
+  readonly folders: readonly [string, string[]][];
+  readonly savedDesks: readonly [string, number][];
   readonly appPage: { readonly query: string; readonly index: number; readonly pages: number; readonly count: number } | null;
   readonly settings: {
     readonly deviceMode: "auto" | "compact" | "desktop" | "paper";
@@ -213,6 +223,7 @@ export interface Desktop {
     readonly gestures: GestureBindings;
     readonly fullscreenGestures: boolean;
     readonly pinHub: boolean;
+    readonly autoHideShelf: boolean;
     readonly scrollSpeed: number;
     readonly mouseScrollSpeed: number;
     readonly restoreSession: boolean;
@@ -247,6 +258,8 @@ export interface Desktop {
   readonly rdpSession: boolean;
   readonly clipboardAvailable: boolean;
   readonly clipboardService: boolean;
+  readonly clipboardHistoryEnabled: boolean;
+  readonly clipboardHistory: readonly [number, string][];
   readonly canLock: boolean;
   readonly canControlSystem: boolean;
   readonly canLaunch: boolean;
@@ -254,8 +267,12 @@ export interface Desktop {
   readonly canNetwork: boolean;
   readonly canDragThree: boolean;
   readonly canSearchFiles: boolean;
-  readonly system: { wifi: boolean | null; bluetooth: boolean | null; powerSaver: boolean | null; suspend: boolean };
-  readonly documents: readonly { id: number; name: string; folder: string }[];
+  readonly system: {
+    wifi: boolean | null; bluetooth: boolean | null; powerSaver: boolean | null; suspend: boolean;
+    networks: readonly [name: string, connected: boolean][];
+    outputs: readonly [name: string, selected: boolean][];
+  };
+  readonly documents: readonly { id: number; name: string; folder: string; pinned: boolean }[];
   readonly contacts: readonly { id: number; name: string; email: string }[];
   readonly query: string;
   readonly hubAvailable: boolean;
@@ -309,6 +326,7 @@ export type Action =
   | { invokeAgent: { connection: number; id: string } }
   | { revokeAccess: ServiceAccess }
   | { annotate: { select: boolean } }
+  | { screenshot: { target: "screen" | "area" | { window: number }; annotate: boolean } }
   | { activateWorkspace: number }
   | { createDesk: string }
   | { renameDesk: { id: number; name: string } }
@@ -321,6 +339,8 @@ export type Action =
   | { removeDisplay: number }
   | { assignDisplay: { id: number; workspace: number } }
   | { focusWindow: number }
+  | { pairWindow: number }
+  | { ungroupWindow: number }
   | { shelfWindow: number }
   | { toggleMaximize: number }
   | { exitFullscreen: number }
@@ -334,8 +354,13 @@ export type Action =
   | { motionTargets: { page: "desktop" | "overview"; rects: [number, MotionRect][] } }
   | { search: string }
   | { browseApps: { query: string; index: number } }
+  | { arrangeApp: { id: string; target: string; group: boolean } }
+  | { renameFolder: { id: string; name: string } }
+  | { removeFromFolder: string }
+  | "saveDesk" | { restoreDesk: number } | { deleteSavedDesk: number }
   | { compose: number }
   | { openDocument: number }
+  | { pinDocument: { id: number; pinned: boolean } }
   | { reorderPin: { id: string; index: number } }
   | { setPinned: { id: string; pinned: boolean } }
   | { setVertical: boolean }
@@ -361,9 +386,12 @@ export type Action =
   | { gestures: GestureBindings }
   | "resetGestures"
   | { pinHub: boolean }
+  | { autoHideShelf: boolean }
   | { scrollSpeed: number }
   | { mouseScrollSpeed: number }
   | { setWifi: boolean }
+  | { connectNetwork: string }
+  | { selectOutput: string }
   | { setBluetooth: boolean }
   | { setPowerSaver: boolean }
   | "lock" | "suspend" | "endSession" | "recoverShell" | "revokeClipboardService"
@@ -380,6 +408,10 @@ export type Action =
   | { toggleDevice: number }
   | { dismiss: number }
   | { copyNotification: number }
+  | { clipboardHistory: boolean }
+  | { selectClip: number }
+  | { removeClip: number }
+  | "clearClipHistory"
   | { shareNotification: { connection: number; id: number } }
   | { notificationAction: { id: number; key: string } }
   | "sendClipboard" | "receiveClipboard" | "stopSharing";

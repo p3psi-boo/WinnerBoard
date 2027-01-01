@@ -22,7 +22,7 @@ use smithay::{
     desktop::{Window, WindowSurfaceType},
     input::pointer::CursorIcon,
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::{self, ResizeEdge},
-    utils::{Logical, Point, Rectangle, Transform},
+    utils::{Logical, Point, Rectangle, Size, Transform},
     wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData},
 };
 
@@ -45,6 +45,7 @@ pub(crate) enum Part {
     Minimize,
     Maximize,
     Close,
+    Divider,
     Resize(ResizeEdge),
 }
 
@@ -71,6 +72,7 @@ impl State {
         let press = self.frame_input.pressed();
         let hit = press.or_else(|| self.frame_input.hovered());
         match hit.map(|hit| hit.part) {
+            Some(Part::Divider) => CursorIcon::EwResize,
             Some(Part::Resize(edge)) => match edge {
                 ResizeEdge::Top | ResizeEdge::Bottom => CursorIcon::NsResize,
                 ResizeEdge::Left | ResizeEdge::Right => CursorIcon::EwResize,
@@ -106,6 +108,25 @@ impl State {
         let client = crate::animation::window_under(space, point);
         for window in space.elements().rev() {
             let area = space.element_geometry(window)?;
+            if let Some(mut divider) = self.frame_divider(window, area) {
+                let middle = (point.y - f64::from(divider.loc.y + divider.size.h / 2)).abs();
+                let grip = if middle < f64::from(HEIGHT) { EDGE } else { 1 };
+                divider.loc.x -= grip;
+                divider.size.w += 2 * grip;
+                if divider.to_f64().contains(point) {
+                    if client.is_some_and(|(target, origin)| {
+                        target
+                            .surface_under(point - origin, WindowSurfaceType::POPUP)
+                            .is_some()
+                    }) {
+                        return None;
+                    }
+                    return Some(Hit {
+                        window: window.clone(),
+                        part: Part::Divider,
+                    });
+                }
+            }
             let local = crate::animation::inverse(window, area, point);
             let width = area.size.w.min(work.w);
             let height = area.size.h + HEIGHT;
@@ -165,6 +186,26 @@ impl State {
         None
     }
 
+    fn frame_divider(
+        &self,
+        window: &Window,
+        area: Rectangle<i32, Logical>,
+    ) -> Option<Rectangle<i32, Logical>> {
+        if !self.windows_visible()
+            || window
+                .user_data()
+                .get::<Placement>()?
+                .visible
+                .get()
+                .is_some()
+        {
+            return None;
+        }
+        let mut rect = self.wm.divider(window)?;
+        rect.loc += area.loc - self.wm.origin(window);
+        Some(rect)
+    }
+
     pub(crate) fn window_frame<R: ImportMem>(
         &self,
         renderer: &mut R,
@@ -177,9 +218,48 @@ impl State {
         R::TextureId: Send + Clone + 'static,
     {
         let surface = window.toplevel().unwrap();
-        if self.wm.is_fullscreen(window) || decoration_height(surface) == 0 || area.size.is_empty()
-        {
+        if self.wm.is_fullscreen(window) || area.size.is_empty() {
             return Ok(Vec::new());
+        }
+        let divider = if let Some(rect) = self.frame_divider(window, area) {
+            let style = Divider {
+                size: rect.size,
+                appearance,
+                active: self
+                    .frame_input
+                    .pressed()
+                    .or_else(|| self.frame_input.hovered())
+                    .is_some_and(|hit| &hit.window == window && hit.part == Part::Divider),
+            };
+            let mut cache = window
+                .user_data()
+                .get_or_insert(RefCell::<Option<(Divider, MemoryRenderBuffer)>>::default)
+                .borrow_mut();
+            if cache.as_ref().is_none_or(|(old, _)| old != &style) {
+                match style.paint() {
+                    Ok(buffer) => *cache = Some((style, buffer)),
+                    Err(error) => eprintln!("Drawing split divider: {error}"),
+                }
+            }
+            cache
+                .as_ref()
+                .map(|(_, buffer)| {
+                    MemoryRenderBufferRenderElement::from_buffer(
+                        renderer,
+                        (f64::from(rect.loc.x), f64::from(rect.loc.y)),
+                        buffer,
+                        Some(alpha),
+                        None,
+                        None,
+                        Kind::Unspecified,
+                    )
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        if decoration_height(surface) == 0 {
+            return Ok(divider.into_iter().collect());
         }
         let id = window.user_data().get::<Placement>().unwrap().id;
         let (title, initial) = with_states(surface.wl_surface(), |states| {
@@ -208,7 +288,8 @@ impl State {
             (title, initial)
         });
         let hovered = self.frame_input.hovered().filter(|hit| {
-            &hit.window == window && !matches!(hit.part, Part::Caption | Part::Resize(_))
+            &hit.window == window
+                && !matches!(hit.part, Part::Caption | Part::Resize(_) | Part::Divider)
         });
         let floating = self.wm.can_float(window);
         let width = area.size.w;
@@ -237,12 +318,14 @@ impl State {
                 Ok(buffer) => *cache = Some((style, buffer)),
                 Err(error) => {
                     eprintln!("Drawing window frame: {error}");
-                    return Ok(Vec::new());
+                    return Ok(divider.into_iter().collect());
                 }
             }
         }
         drop(cache);
-        Self::cached_frame(renderer, window, area, alpha)
+        let mut frames = Self::cached_frame(renderer, window, area, alpha)?;
+        frames.extend(divider);
+        Ok(frames)
     }
 
     pub(crate) fn cached_frame<R: ImportMem>(
@@ -288,6 +371,53 @@ impl State {
             slice(-PAD, area.size.h, 0, top + 1, full, PAD, PAD)?;
         }
         Ok(elements)
+    }
+}
+
+#[derive(PartialEq)]
+struct Divider {
+    size: Size<i32, Logical>,
+    appearance: Appearance,
+    active: bool,
+}
+
+impl Divider {
+    fn paint(&self) -> crate::Result<MemoryRenderBuffer> {
+        let image = ImageSurface::create(Format::ARgb32, self.size.w, self.size.h)?;
+        let ctx = Context::new(&image)?;
+        let Appearance {
+            dark,
+            contrast,
+            accent,
+            ..
+        } = self.appearance;
+        if dark {
+            ctx.set_source_rgb(0.06, 0.09, 0.16);
+        } else {
+            ctx.set_source_rgb(0.895, 0.924, 0.943);
+        }
+        ctx.paint()?;
+        if self.active
+            && !contrast
+            && let Some(rgb) = accent
+        {
+            let [r, g, b] = rgb.map(|v| f64::from(v) / 255.);
+            ctx.set_source_rgb(r, g, b);
+        } else if dark {
+            ctx.set_source_rgb(0.95, 0.96, 0.98);
+        } else {
+            ctx.set_source_rgb(0.09, 0.18, 0.25);
+        }
+        ctx.set_line_cap(LineCap::Round);
+        ctx.set_line_width(if self.active || contrast { 4.0 } else { 3.0 });
+        let x = f64::from(self.size.w) / 2.;
+        let y = f64::from(self.size.h) / 2.;
+        let half = if self.active { 24.0 } else { 16.0 };
+        ctx.move_to(x, y - half);
+        ctx.line_to(x, y + half);
+        ctx.stroke()?;
+        drop(ctx);
+        buffer(image)
     }
 }
 

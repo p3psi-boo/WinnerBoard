@@ -2,6 +2,7 @@ mod annotation;
 mod document;
 mod paint;
 
+use annotation::Annotation;
 use document::Document;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
@@ -117,7 +118,9 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mut dimensions = None;
     let mut select = false;
-    const USAGE: &str = "usage: winnerboard-ink [--annotate WIDTH HEIGHT [--select]] [--pen-only]";
+    let mut save = false;
+    const USAGE: &str =
+        "usage: winnerboard-ink [--annotate WIDTH HEIGHT [--select] [--save]] [--pen-only]";
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--pen-only" => pen_only = true,
@@ -128,12 +131,19 @@ fn main() -> Result<()> {
                 ))
             }
             "--select" if dimensions.is_some() => select = true,
+            "--save" if dimensions.is_some() => save = true,
             _ => return Err(USAGE.into()),
         }
     }
-    let annotation = dimensions
-        .map(|(w, h)| annotation::Annotation::receive(w, h, select))
-        .transpose()?;
+    let annotation = if let Some((w, h)) = dimensions {
+        let frame = Annotation::receive(w, h, select, save)?;
+        if save && !select {
+            return frame.save_png(&frame.image);
+        }
+        Some(frame)
+    } else {
+        None
+    };
     let document = Document::load(pen_only, annotation)?;
     let conn = Connection::connect_to_env()?;
     let (globals, mut queue) = registry_queue_init(&conn)?;
@@ -152,6 +162,9 @@ fn main() -> Result<()> {
         "Quick note"
     });
     window.set_app_id("dev.winnerboard.Ink");
+    if save {
+        window.set_fullscreen(None);
+    }
     window.commit();
     let seats = SeatState::new(&globals, &qh);
     let mut tablet = Tablet::new(&globals, &qh);
@@ -187,13 +200,21 @@ fn main() -> Result<()> {
         active: None,
     };
     let result = (|| -> Result<()> {
-        while !app.exit {
+        loop {
             queue.blocking_dispatch(&mut app)?;
-            if app.configured && app.dirty && !app.pending && !app.exit {
+            if app.exit {
+                return Ok(());
+            }
+            if let Some(a) = &app.document.annotation
+                && a.save_only
+                && !a.selecting
+            {
+                return a.export(&app.document);
+            }
+            if app.configured && app.dirty && !app.pending {
                 app.draw(&qh)?;
             }
         }
-        Ok(())
     })();
     if app.active.is_some() {
         app.document.finish();
@@ -297,6 +318,14 @@ impl App {
             .find(|input| input.keyboard.as_ref() == Some(keyboard))
     }
 
+    fn finish_stroke(&mut self) {
+        self.document.finish();
+        self.active = None;
+        if self.document.save_only() && self.document.selecting() {
+            self.exit = true;
+        }
+    }
+
     fn input(&mut self, seat: &WlSeat, phase: Phase, sample: Sample, eraser: bool) {
         if matches!(phase, Phase::Down)
             && self.touch_view.as_ref().is_some_and(|view| {
@@ -312,7 +341,9 @@ impl App {
             Phase::Hover | Phase::Leave | Phase::Button { .. } => return,
             Phase::Down if self.active.is_some() => return,
             Phase::Down if self.pinch.is_some() && sample.source == Source::Mouse => return,
-            Phase::Down if sample.y < 48.0 => self.document.button(sample.x, self.width),
+            Phase::Down if sample.y < 48.0 && !self.document.save_only() => {
+                self.document.button(sample.x, self.width)
+            }
             Phase::Down => {
                 if !self.document.selecting()
                     && self.document.pen_only
@@ -327,8 +358,7 @@ impl App {
             Phase::Move => self.document.extend(sample),
             Phase::Up => {
                 self.document.extend(sample);
-                self.document.finish();
-                self.active = None;
+                self.finish_stroke();
             }
             Phase::Cancel => {
                 self.document.cancel();
@@ -558,7 +588,7 @@ impl TouchHandler for App {
                     offset: self.document.offset,
                 });
             }
-        } else if y < 48. {
+        } else if y < 48. && !self.document.save_only() {
             if self.active.is_none() && self.pinch.is_none() && self.touch_view.is_none() {
                 input.toolbar_tap = Some(x);
             }
@@ -667,8 +697,7 @@ impl TouchHandler for App {
             self.dirty = true;
         }
         if empty && self.owns(seat, Source::Touch) {
-            self.document.finish();
-            self.active = None;
+            self.finish_stroke();
             self.dirty = true;
         }
     }
@@ -731,10 +760,16 @@ impl KeyboardHandler for App {
         _: u32,
         event: KeyEvent,
     ) {
-        if !self
-            .keyboard_input(keyboard)
-            .is_some_and(|input| input.focused && input.ctrl)
-        {
+        let Some(input) = self.keyboard_input(keyboard).filter(|input| input.focused) else {
+            return;
+        };
+        if event.keysym == Keysym::Escape {
+            if self.document.save_only() {
+                self.exit = true;
+            }
+            return;
+        }
+        if !input.ctrl {
             return;
         }
         match event.keysym {

@@ -49,7 +49,9 @@ use smithay::{
     input::{Seat, SeatState},
     output::Output,
     reexports::{
-        calloop::{EventLoop, Interest, Mode, PostAction, generic::Generic, ping::make_ping},
+        calloop::{
+            EventLoop, Interest, Mode, PostAction, channel, generic::Generic, ping::make_ping,
+        },
         wayland_server::{Display, DisplayHandle, backend::ClientData},
     },
     utils::{Logical, Physical, Rectangle, Size},
@@ -116,6 +118,8 @@ struct State {
     companion: Option<protocol::Companion>,
     socket_name: std::ffi::OsString,
     annotation: Option<desktop::Annotation>,
+    screenshot_result: channel::Sender<bool>,
+    private_frame: Option<u32>,
     hub_config: Option<PathBuf>,
     contacts: Option<PathBuf>,
     remote: Option<remote::Remote>,
@@ -132,6 +136,8 @@ struct State {
     capture: capture::Capture,
     desktop: winnerboard_core::Desktop,
     catalog: Vec<winnerboard_core::App>,
+    launch_counts: std::collections::BTreeMap<String, u32>,
+    library: winnerboard_session::persistence::Library,
     transitions: animation::Transitions,
     panel_clip: Option<Vec<Rectangle<i32, Logical>>>,
     home: bool,
@@ -503,6 +509,12 @@ fn main() -> Result<()> {
     protocol::init(&handle, companion);
     icon::init(&handle);
     let mut events = EventLoop::<State>::try_new()?;
+    let (screenshot_result, results) = channel::channel();
+    events.handle().insert_source(results, |event, _, state| {
+        if let channel::Event::Msg(saved) = event {
+            state.screenshot_feedback(saved);
+        }
+    })?;
     for signal in [SIGINT, SIGTERM, SIGUSR1] {
         let (reader, writer) = UnixStream::pair()?;
         pipe::register(signal, writer)?;
@@ -551,6 +563,8 @@ fn main() -> Result<()> {
         graphics,
         socket_name: socket_name.clone(),
         annotation: None,
+        screenshot_result,
+        private_frame: None,
         compositor: CompositorState::new::<State>(&handle),
         buffers: buffers::Buffers::new(&handle, &events, &mut backend),
         timing: timing::Timing::new(&handle),
@@ -582,11 +596,13 @@ fn main() -> Result<()> {
         sessions: session::Sessions::new(&handle),
         suspend_pending: false,
         remote: None,
-        clipboard: clipboard::Clipboard::default(),
+        clipboard: clipboard::Clipboard::new(&mut events),
         toplevels: toplevels::Toplevels::new(&handle),
         output_management: output_management::OutputManagement::new(&handle, headless),
         capture: capture::Capture::new(&handle, capture, previews),
         catalog: Vec::new(),
+        launch_counts: Default::default(),
+        library: Default::default(),
         desktop: winnerboard_core::Desktop {
             rdp_session,
             previews,
@@ -805,6 +821,7 @@ fn main() -> Result<()> {
             state.idle_deadline(),
             state.timing_deadline(),
             state.consent.as_ref().map(|dialog| dialog.deadline),
+            state.annotation.as_ref().map(|capture| capture.deadline),
             save_deadline,
         ]
         .into_iter()
@@ -824,6 +841,13 @@ fn main() -> Result<()> {
         state.release_timers();
         state.fire_frame_menu();
         state.check_idle();
+        if state
+            .annotation
+            .as_ref()
+            .is_some_and(|capture| Instant::now() >= capture.deadline)
+        {
+            state.deliver_annotation(None);
+        }
         if state.consent.as_ref().is_some_and(|dialog| {
             state.lock_requested || state.lock.active() || Instant::now() >= dialog.deadline
         }) {
@@ -864,6 +888,9 @@ fn main() -> Result<()> {
             .as_ref()
             .is_some_and(|remote| remote.connection.is_some());
         if state.desktop.sharing != sharing || state.desktop.remote_control != controlled {
+            if sharing || controlled {
+                state.clear_clip_history();
+            }
             state.desktop.sharing = sharing;
             state.desktop.remote_control = controlled;
             state.wm.changed = true;
@@ -871,6 +898,7 @@ fn main() -> Result<()> {
         state.apply_remote_resize(&mut backend);
         state.apply_display_action(&mut backend);
         state.apply_pending_output(&mut backend);
+        state.update_shelf();
         if state.wm.changed {
             state.apply_layout_policy();
             state.sync_sessions();
@@ -917,6 +945,7 @@ fn main() -> Result<()> {
                 events.handle().remove(host.process);
             }
             state.transitions = animation::Transitions::default();
+            state.set_clipboard_history(false);
             state.show_page(winnerboard_core::Page::Desktop);
             if recover && bundle.is_some() {
                 start_services(&mut state, &events, desktop::ServiceStart::Reconnect);

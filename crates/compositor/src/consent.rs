@@ -116,6 +116,10 @@ impl Consent {
                 "Allow remote access?".into(),
                 "Send your copied text to the remote client once.".into(),
             ),
+            Action::ClipboardHistory(true) => (
+                "Enable clipboard history?".into(),
+                "Keep the last five copied texts in memory for this session. Locking or sharing your screen clears them.".into(),
+            ),
             Action::PressWidget(ref press) => {
                 let detail = match state.widget_effect(press) {
                     Some(WidgetEffect::Fetch) => "Read the configured HTTPS data source once.",
@@ -132,15 +136,16 @@ impl Consent {
                 "Allow remote access?".into(),
                 "Let the remote client replace your clipboard with its text once.".into(),
             ),
-            Action::Annotate { select } => (
-                "Allow WinnerBoard Ink?".into(),
-                if select {
-                    "Capture this display once, then select an area to annotate."
-                } else {
-                    "Capture this display once for annotation."
-                }
-                .into(),
-            ),
+            Action::Screenshot { target, annotate } => {
+                use winnerboard_core::CaptureTarget;
+                let source = match target {
+                    CaptureTarget::Screen => "Capture this display once",
+                    CaptureTarget::Area => "Capture this display once and select an area",
+                    CaptureTarget::Window(_) => "Capture the active window once",
+                };
+                let destination = if annotate { "Open in WinnerBoard Ink." } else { "Save a PNG in Pictures." };
+                ("Allow screen capture?".into(), format!("{source}.\n{destination}"))
+            }
             _ => return Err("Unsupported consent request".into()),
         };
         let usable = state.usable_area();

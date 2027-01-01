@@ -787,7 +787,7 @@ impl SelectionHandler for State {
     fn new_selection(
         &mut self,
         target: SelectionTarget,
-        _: Option<SelectionSource>,
+        source: Option<SelectionSource>,
         seat: Seat<Self>,
     ) {
         if seat == self.seat && target == SelectionTarget::Clipboard {
@@ -801,6 +801,7 @@ impl SelectionHandler for State {
                 self.decide(false);
             }
             self.clipboard.selection_changed();
+            self.record_clip(source);
         }
     }
 

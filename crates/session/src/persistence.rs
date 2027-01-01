@@ -332,18 +332,87 @@ pub fn load_recovery(desks: &[(WorkspaceId, String)]) -> io::Result<Recovery> {
     Ok(recovery)
 }
 
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Library {
+    pub order: Vec<(usize, String)>,
+    pub folders: Vec<(String, Vec<String>)>,
+    pub desks: Vec<DeskTemplate>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeskTemplate {
+    pub name: String,
+    pub layout: Layout,
+    pub windows: Vec<crate::SavedWindow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<([usize; 2], u16)>,
+}
+
 #[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UserData {
     pub note: String,
     pub tasks: Vec<(String, bool)>,
+    #[serde(default)]
+    pub library: Library,
 }
 
 impl UserData {
     fn validate(&self) -> io::Result<()> {
+        let valid_app = |id: &str| {
+            !id.is_empty()
+                && id.len() <= 255
+                && !id.contains('/')
+                && !id.chars().any(char::is_control)
+        };
+        let mut ordered = std::collections::BTreeSet::new();
+        let mut grouped = std::collections::BTreeSet::new();
         if self.note.len() > 768
             || self.tasks.len() > 32
             || self.tasks.iter().any(|(task, _)| task.len() > 160)
+            || self.library.order.len() > 128
+            || self
+                .library
+                .order
+                .iter()
+                .any(|(_, id)| !valid_app(id) || !ordered.insert(id))
+            || self.library.folders.iter().any(|(name, ids)| {
+                name.trim().is_empty()
+                    || name.chars().count() > 32
+                    || name.chars().any(char::is_control)
+                    || !(2..=16).contains(&ids.len())
+                    || ids.iter().any(|id| !valid_app(id) || !grouped.insert(id))
+            })
+            || grouped.len() > 32
+            || self.library.desks.len() > 6
+            || self.library.desks.iter().any(|desk| {
+                let mut paired = std::collections::BTreeSet::new();
+                desk.name.trim().is_empty()
+                    || desk.name.chars().count() > 40
+                    || desk.name.chars().any(char::is_control)
+                    || !(1..=12).contains(&desk.windows.len())
+                    || desk.groups.iter().any(|(members, ratio)| {
+                        desk.layout != Layout::Floating
+                            || !(1..10_000).contains(ratio)
+                            || members.iter().enumerate().any(|(side, &slot)| {
+                                !paired.insert(slot)
+                                    || desk.windows.get(slot).is_none_or(|w| {
+                                        w.snapped != Some(side == 1)
+                                            || w.minimized
+                                            || w.fullscreen
+                                            || w.maximized
+                                    })
+                            })
+                    })
+                    || desk.windows.iter().any(|window| {
+                        !valid_app(&window.app)
+                            || window
+                                .size
+                                .is_some_and(|size| size.iter().any(|v| !(1..=16_384).contains(v)))
+                    })
+            })
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -362,6 +431,7 @@ impl UserData {
         let data = Self {
             note: legacy.settings.note,
             tasks: legacy.settings.tasks,
+            library: Library::default(),
         };
         if data != Self::default()
             && let Err(error) = save(&path, &data)
@@ -429,10 +499,11 @@ impl Writer {
         })
     }
 
-    pub fn submit_data(&self, settings: &Settings) {
+    pub fn submit_data(&self, settings: &Settings, library: &Library) {
         self.pending.lock().unwrap().data = Some(UserData {
             note: settings.note.clone(),
             tasks: settings.tasks.clone(),
+            library: library.clone(),
         });
         self.notify();
     }

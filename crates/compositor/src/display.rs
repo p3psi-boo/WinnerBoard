@@ -430,6 +430,52 @@ where
     let desk = state.wm.active_id();
     scene::begin::<R>(state, &state.output, desk);
     let mut system = cursor_elements(state, desk, &state.output, renderer)?;
+    if let Some(preview) = &state.input.shelf.preview {
+        let area = preview.area;
+        if state.desktop.previews
+            && area.size.h > HEIGHT + 12
+            && let Some((_, window)) = preview.window.and_then(|id| state.wm.locate(id))
+            && let Some(surface) = window.toplevel()
+        {
+            let bounds = window.bbox();
+            if !bounds.size.is_empty() {
+                let ratio = (f64::from(area.size.w - 24) / f64::from(bounds.size.w))
+                    .min(f64::from(area.size.h - HEIGHT - 12) / f64::from(bounds.size.h));
+                let size: Size<i32, Logical> = bounds.size.to_f64().upscale(ratio).to_i32_round();
+                let offset = Point::from((
+                    (area.size.w - size.w) / 2,
+                    HEIGHT + (area.size.h - HEIGHT - 12 - size.h) / 2,
+                ));
+                let origin = (area.loc + offset).to_physical_precise_round(scale);
+                let surfaces: Vec<WaylandSurfaceRenderElement<R>> =
+                    render_elements_from_surface_tree(
+                        renderer,
+                        surface.wl_surface(),
+                        origin - bounds.loc.to_physical_precise_round(scale),
+                        scale,
+                        1.0,
+                        Kind::Unspecified,
+                    );
+                system.extend(surfaces.into_iter().map(|element| {
+                    WindowElement::Content(RescaleRenderElement::from_element(
+                        element, origin, ratio,
+                    ))
+                }));
+            }
+        }
+        system.push(WindowElement::Memory(
+            MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                area.loc.to_f64().to_physical(scale),
+                &preview.buffer,
+                None,
+                None,
+                None,
+                Kind::Unspecified,
+            )
+            .map_err(Error::Rendering)?,
+        ));
+    }
     if let Some(consent) = &state.consent {
         system.push(WindowElement::Memory(
             MemoryRenderBufferRenderElement::from_buffer(
@@ -740,7 +786,7 @@ impl State {
         let reveal = slide.overview_reveal().filter(|_| self.consent.is_none());
         let active = self.wm.active_id();
         let usable = self.usable_area();
-        let work = self.wm.work_area();
+        let work = self.visible_work_area();
         let shared = self.transition_to_overview();
         let main = reveal
             .filter(|_| !shared)
@@ -803,11 +849,32 @@ impl State {
         R: ExportMem + ImportAll + Offscreen<T>,
         R::TextureId: Clone + 'static,
     {
+        if let Some(id) = self.pending_window_capture() {
+            let frame = (|| {
+                if self.capture_window() != Some(id) {
+                    return None;
+                }
+                let (_, window) = self.wm.locate(id)?;
+                let size = window
+                    .bbox()
+                    .size
+                    .to_physical_precise_round(self.output.current_scale().fractional_scale());
+                if !(1..=4096).contains(&size.w) || !(1..=4096).contains(&size.h) {
+                    return None;
+                }
+                let mapping =
+                    self.copy_window::<R, T>(renderer, id, transform, [size.w, size.h])?;
+                let pixels = renderer.map_texture(&mapping).ok()?;
+                crate::capture::annotation_frame(size, pixels, Transform::Normal, mapping.flipped())
+            })();
+            self.deliver_annotation(frame);
+        }
         if !self.desktop.previews || self.desktop.page != Page::Overview || self.lock.active() {
             return;
         }
         for id in self.capture.pending_previews() {
-            if let Some(mapping) = self.copy_preview::<R, T>(renderer, id, transform)
+            if let Some(mapping) =
+                self.copy_window::<R, T>(renderer, id, transform, PREVIEW_SIZE.map(|n| n as i32))
                 && let Ok(pixels) = renderer.map_texture(&mapping)
             {
                 self.capture
@@ -818,11 +885,12 @@ impl State {
         }
     }
 
-    fn copy_preview<R, T>(
+    fn copy_window<R, T>(
         &self,
         renderer: &mut R,
         id: WindowId,
         transform: Transform,
+        [w, h]: [i32; 2],
     ) -> Option<R::TextureMapping>
     where
         R: ExportMem + ImportAll + Offscreen<T>,
@@ -833,7 +901,6 @@ impl State {
         if bounds.size.is_empty() {
             return None;
         }
-        let [w, h] = PREVIEW_SIZE.map(|n| n as i32);
         let scale = (w as f64 / bounds.size.w as f64).min(h as f64 / bounds.size.h as f64);
         let bounds: Rectangle<i32, Physical> = bounds.to_physical_precise_round(scale);
         let origin = (
@@ -868,7 +935,7 @@ impl State {
     }
 
     fn wants_copy(&mut self, damage: Option<&[Rectangle<i32, Physical>]>) -> bool {
-        if self.lock.active() || self.consent.is_some() {
+        if self.lock.active() || self.consent.is_some() || self.private_frame.is_some() {
             return false;
         }
         let capture = self.capture.wants_frame(damage);

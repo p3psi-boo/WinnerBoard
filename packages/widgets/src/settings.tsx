@@ -1,10 +1,10 @@
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import { Text, View } from "@pocketjs/framework/solid/components";
 import {
-  DEFAULT_GESTURES, accent, activateWorkspace, activeDisplay, activeWorkspace, desktop, displays, onShellKey,
+  DEFAULT_GESTURES, accent, activateWorkspace, activeDisplay, activeWorkspace, desktop, displays, listOffset, onShellGesture, onShellKey,
   request, showPage, textField, workspaces, type Desktop, type Display, type GestureBindings, type PointerOptions, type ServiceAccess, type Widget,
 } from "@winnerboard/sdk";
-import { AccentFill, Icon, TouchButton, type SymbolName } from "@winnerboard/ui";
+import { AccentFill, AppIcon, Icon, TouchButton, type SymbolName } from "@winnerboard/ui";
 import { Rows, clip, nextIndex, reveal, type Area } from "./panel";
 
 export const widgetNames: Record<Widget, string> = {
@@ -14,14 +14,16 @@ export const widgetNames: Record<Widget, string> = {
 
 interface Option {
   title: string;
+  app?: string;
   icon?: SymbolName;
   value?: string;
   checked?: boolean;
   run?: () => void;
+  action?: { icon: SymbolName; selected?: boolean; run: () => void };
   step?: (direction: number) => void;
 }
 
-function Options(props: Area & { items: readonly Option[]; section: string; back?: () => void; target?: string }) {
+export function Options(props: Area & { items: readonly Option[]; section: string; back?: () => void; target?: string }) {
   const [cursor, setCursor] = createSignal(Math.max(0, props.items.findIndex(item => item.title === props.target)));
   const selected = () => Math.min(cursor(), props.items.length - 1);
   const header = () => props.section ? 52 : 0;
@@ -32,6 +34,7 @@ function Options(props: Area & { items: readonly Option[]; section: string; back
   onShellKey(key => {
     const item = props.items[selected()];
     if (key === "Backspace") return props.back?.();
+    if (item?.action && key === (item.action.icon === "close" ? "Delete" : "ArrowRight")) return item.action.run();
     if (key === "Enter" || key === " ") return item?.run ? item.run() : item?.step?.(1);
     if (item?.step && (key === "ArrowLeft" || key === "ArrowRight")) {
       return item.step(key === "ArrowLeft" ? -1 : 1);
@@ -54,7 +57,8 @@ function Options(props: Area & { items: readonly Option[]; section: string; back
       <Rows {...props} top={props.top + header()} height={Math.max(0, props.height - header())} row={row()} items={props.items}
         render={item => {
           const dark = () => desktop()?.settings.dark && item !== props.items[selected()];
-          const room = () => props.width - (item.icon ? 68 : 32) - (item.step ? 100 : item.checked != null ? 56 : 0);
+          const actions = item.step ? 96 : item.action ? 48 : 0;
+          const room = () => props.width - (item.icon || item.app ? 68 : 32) - actions - (item.checked != null ? 56 : 0);
           return (
             <View class={item === props.items[selected()]
               ? accent() === "amber" ? "w-full flex-row items-center justify-between rounded-[16] bg-amber-100"
@@ -65,8 +69,11 @@ function Options(props: Area & { items: readonly Option[]; section: string; back
               style={{ height: row() - 6 }}>
               <AccentFill selected={item === props.items[selected()]} tint radius={16} />
               <View focusable={!!item.run} onPress={() => item.run?.()} class="h-full flex-row pl-3 gap-3 items-center"
-                style={{ width: props.width - (item.step ? 96 : 0) }}>
-                <Show when={item.icon}>{icon => <Icon name={icon()} size={26} />}</Show>
+                style={{ width: props.width - actions }}>
+                <Show when={item.icon}>{icon =>
+                  <View class={dark() ? "rounded-[13] bg-slate-100" : ""}><Icon name={icon()} size={26} /></View>
+                }</Show>
+                <Show when={item.app}>{app => <AppIcon id={app()} name={item.title} size={28} />}</Show>
                 <View class="flex-col justify-center" style={{ width: room() }}>
                   <Text class={dark()
                     ? desktop()?.settings.largeText ? "text-lg font-bold text-white" : "text-sm font-bold text-white"
@@ -85,6 +92,14 @@ function Options(props: Area & { items: readonly Option[]; section: string; back
                   </View>
                 </Show>
               </View>
+              <Show when={item.action}>{action =>
+                <View focusable class={action().selected
+                  ? "w-12 h-12 rounded-full items-center justify-center bg-teal-200 active:bg-teal-300"
+                  : dark() ? "w-12 h-12 rounded-full items-center justify-center bg-slate-200 active:bg-slate-300"
+                  : "w-12 h-12 rounded-full items-center justify-center hover:bg-slate-200 active:bg-slate-300"} onPress={action().run}>
+                  <Icon name={action().icon} size={20} />
+                </View>
+              }</Show>
               <Show when={item.step}>
                 <View class="flex-row items-center">
                   <For each={[-1, 1]}>{step =>
@@ -122,54 +137,244 @@ function sharingOptions(state: Desktop): Option[] {
   return rows;
 }
 
+function quickTiles(state: Desktop) {
+  const { settings, system } = state;
+  const tiles = sharingOptions(state);
+  if (state.canControlSystem) {
+    if (system.wifi != null) tiles.push({
+      title: "Wi-Fi", icon: "wifi", checked: system.wifi, value: system.networks.find(n => n[1])?.[0],
+      run: () => request({ setWifi: !system.wifi }),
+    });
+    if (system.bluetooth != null) tiles.push({ title: "Bluetooth", checked: system.bluetooth, run: () => request({ setBluetooth: !system.bluetooth }) });
+    if (system.powerSaver != null) tiles.push({ title: "Power saver", checked: system.powerSaver, run: () => request({ setPowerSaver: !system.powerSaver }) });
+  }
+  if (settings.deviceMode !== "paper" && !state.components.some(c => c.entry.mount === "theme")) {
+    tiles.push({ title: "Dark theme", checked: settings.dark, run: () => request({ dark: !settings.dark }) });
+  }
+  if (state.canAnnotate) tiles.push({ title: "Screen capture", icon: "ink", run: () => showPage("capture") });
+  return tiles;
+}
+
+function quickRows(width: number) {
+  const state = desktop()!;
+  const tiles = quickTiles(state);
+  const columns = width < (state.settings.largeText ? 356 : 264) ? 1 : 2;
+  const rows: (Option[] | "volume" | "brightness")[] = [];
+  for (let i = 0; i < tiles.length; i += columns) rows.push(tiles.slice(i, i + columns));
+  if (state.volume != null) rows.push("volume");
+  if (state.brightness != null) rows.push("brightness");
+  return rows;
+}
+
+export function controlsHeight(width: number) {
+  const state = desktop()!;
+  const choices = Math.max(state.system.networks.length, state.system.outputs.length);
+  return Math.max(140 + quickRows(width).length * 68, 132 + Math.min(choices, 4) * (state.settings.largeText ? 68 : 56));
+}
+
 export function Controls(props: Area) {
+  const state = () => desktop()!;
+  const dark = () => state().settings.dark;
+  const [detail, setDetail] = createSignal<"networks" | "outputs">();
   const [confirm, setConfirm] = createSignal(false);
-  const items = createMemo<Option[]>(() => {
-    const state = desktop()!;
-    const { system, settings, canControlSystem } = state;
-    const rows: Option[] = [
-      ...sharingOptions(state),
-      { title: "Settings", icon: "settings", run: () => showPage("settings") },
-    ];
-    if (canControlSystem) {
-      if (system.wifi != null) rows.push({ title: "Wi-Fi", checked: system.wifi, run: () => request({ setWifi: !system.wifi }) });
-      if (system.bluetooth != null) rows.push({ title: "Bluetooth", checked: system.bluetooth, run: () => request({ setBluetooth: !system.bluetooth }) });
-    }
-    if (state.volume != null) {
-      const volume = state.volume;
-      rows.push({ title: state.muted ? "Muted" : "Volume", value: volume + "%",
-        run: canControlSystem ? () => request({ setMuted: !state.muted }) : undefined,
-        step: canControlSystem ? d => request({ setVolume: clamp(volume + d * 5, 0, 100) }) : undefined });
-    }
-    if (state.brightness != null) {
-      const brightness = state.brightness;
-      rows.push({ title: "Brightness", value: brightness + "%",
-        step: canControlSystem ? d => request({ setBrightness: clamp(brightness + d * 5, 1, 100) }) : undefined });
-    }
-    if (canControlSystem && system.powerSaver != null) {
-      rows.push({ title: "Power saver", checked: system.powerSaver, run: () => request({ setPowerSaver: !system.powerSaver }) });
-    }
-    if (state.canAnnotate) rows.push({ title: "Pen tools", icon: "ink", run: () => showPage("pen") });
-    if (settings.deviceMode !== "paper" && !state.components.some(c => c.entry.mount === "theme")) {
-      rows.push({ title: "Dark theme", checked: settings.dark, run: () => request({ dark: !settings.dark }) });
-    }
-    if (state.canLock) rows.push({ title: "Lock screen", run: () => request("lock") });
-    if (state.canLock && canControlSystem && system.suspend) {
-      rows.push({ title: confirm() ? "Confirm sleep" : "Sleep", run: () => {
+  const rows = createMemo(() => quickRows(props.width));
+  const items = createMemo(() => (detail() ? state().system[detail()!] : []).map(([title, active]): Option => ({
+    title, value: active ? detail() === "networks" ? "Connected" : "Current output" : undefined,
+    icon: active ? "check" : undefined,
+    run: () => {
+      if (!active) request(detail() === "networks" ? { connectNetwork: title } : { selectOutput: title });
+      setDetail(undefined);
+    },
+  })));
+  createEffect(() => {
+    if (detail() && (!state().canControlSystem || !state().system[detail()!].length)) setDetail(undefined);
+  });
+  const footer = createMemo<Option[]>(() => {
+    const buttons: Option[] = [{ title: "Settings", run: () => showPage("settings") }];
+    if (state().canLock) buttons.push({ title: "Lock", run: () => request("lock") });
+    if (state().canLock && state().canControlSystem && state().system.suspend) {
+      buttons.push({ title: confirm() ? "Confirm" : "Sleep", run: () => {
         if (confirm()) request("suspend");
         setConfirm(!confirm());
       } });
     }
-    return rows;
+    return buttons;
   });
+  const [cursor, select] = createSignal(-1);
+  const height = () => props.height - 60;
+  const hasOutputs = () => state().canControlSystem && !!state().system.outputs.length;
+  const hasNetworks = (tile: Option) => tile.title === "Wi-Fi" && !!state().system.networks.length;
+  const trackLeft = () => props.left + (state().settings.largeText ? 106 : 88);
+  const trackWidth = (kind: "volume" | "brightness") =>
+    props.left + props.width - trackLeft() - (kind === "volume" && hasOutputs() ? 52 : 12);
+  const trackValue = (kind: "volume" | "brightness", x: number) =>
+    clamp(Math.round(100 * (x - trackLeft() - 10) / (trackWidth(kind) - 20)), kind === "volume" ? 0 : 1, 100);
+  const [drag, setDrag] = createSignal<{ kind: "volume" | "brightness"; value: number }>();
+  const change = (kind: "volume" | "brightness", value: number) => {
+    if (kind === "volume") request({ setVolume: clamp(value, 0, 100) });
+    else request({ setBrightness: clamp(value, 1, 100) });
+  };
+  let pressed: "volume" | "brightness" | undefined;
+  let tap = 0;
+  let last = 0;
+  onShellGesture((event, x, y) => {
+    if (detail() || !state().canControlSystem) return false;
+    if (event === "down") {
+      const row = rows()[Math.floor((y - props.top + listOffset()) / 68)];
+      if (typeof row !== "string" || y < props.top || y >= props.top + height()
+        || x < trackLeft() || x >= trackLeft() + trackWidth(row)) return false;
+      pressed = row;
+      tap = trackValue(row, x);
+      return true;
+    }
+    if (!pressed) return false;
+    if (event === "drag" || event === "drop") {
+      const value = trackValue(pressed, x);
+      setDrag({ kind: pressed, value });
+      if (event === "drop" || Date.now() - last >= 60) {
+        change(pressed, value);
+        last = Date.now();
+      }
+    }
+    if (event === "cancel" || event === "drop") {
+      pressed = undefined;
+      setDrag(undefined);
+    }
+    return true;
+  });
+  const actions = createMemo(() => {
+    const entries: { row: number; run?: () => void; step?: (d: number) => void }[] = [];
+    rows().forEach((item, row) => {
+      if (typeof item === "string") {
+        if (!state().canControlSystem) return;
+        entries.push({ row, run: item === "volume" ? () => request({ setMuted: !state().muted }) : undefined,
+          step: d => change(item, state()[item]! + d * 5) });
+        if (item === "volume" && hasOutputs()) entries.push({ row, run: () => setDetail("outputs") });
+      } else for (const tile of item) {
+        entries.push({ row, run: tile.run });
+        if (hasNetworks(tile)) entries.push({ row, run: () => setDetail("networks") });
+      }
+    });
+    for (const button of footer()) entries.push({ row: -1, run: button.run });
+    return entries;
+  });
+  onShellKey(key => {
+    const list = actions();
+    const active = list[cursor()];
+    if (key === "Enter" || key === " ") return (active ?? list[0])?.run?.();
+    if (active?.step && (key === "ArrowLeft" || key === "ArrowRight")) return active.step(key === "ArrowRight" ? 1 : -1);
+    const next = cursor() < 0 ? (key === "Backtab" || key === "ArrowUp" ? list.length - 1 : 0) : nextIndex(key, cursor(), list.length);
+    select(next);
+    const row = list[next]?.row;
+    if (row != null && row >= 0) reveal({ ...props, height: height() }, 0, 68, rows().length, row);
+  });
+  const focused = (row: number, col = 0) => cursor() >= 0 && cursor() === actions().findIndex(a => a.row === row) + col
+    && actions()[cursor()]?.row === row;
   const status = () => [
-    desktop()?.constrained ? "Saving power" : null,
-    desktop()?.connection,
-    desktop()?.battery != null ? desktop()?.battery + "%" + (desktop()?.charging ? " charging" : "") : null,
-    desktop()?.temperature != null ? desktop()?.temperature + "°C" : null,
-    activeDisplay()?.size.join(" x "),
-  ].filter(Boolean).join("   /   ");
-  return <Options {...props} items={items()} section={props.height >= 200 ? status() : ""} />;
+    state().battery != null ? state().battery + "%" + (state().charging ? " charging" : "") : null,
+    state().connection, state().constrained ? "Saving power" : null,
+    state().temperature != null ? state().temperature + "°C" : null,
+  ].filter(Boolean).join(" · ");
+  return (
+    <Show when={!detail()} fallback={
+      <Options {...props} section={detail() === "networks" ? "Wi-Fi" : "Audio output"} back={() => setDetail(undefined)} items={items()} />
+    }>
+      <View class="w-full flex-col" style={{ height: props.height }}>
+        <Rows {...props} height={height()} items={rows().map((_, i) => i)} row={68} render={index => {
+          const tiles = () => {
+            const row = rows()[index];
+            return Array.isArray(row) ? row : [];
+          };
+          const slider = () => {
+            const row = rows()[index];
+            return typeof row === "string" && row;
+          };
+          return (
+            <View class="w-full flex-row items-center justify-between">
+              <For each={tiles()}>{(tile, i) => {
+                const width = () => tiles().length === 2 ? Math.floor((props.width - 8) / 2) : props.width;
+                const column = () => i() + Number(i() > 0 && hasNetworks(tiles()[0]));
+                const room = () => width() - (hasNetworks(tile) ? 48 : 0);
+                const icon = () => room() >= (tile.icon === "wifi" ? 108 : 160) && tile.icon;
+                return (
+                  <View class={tile.checked ? "flex-row items-center rounded-[24] bg-teal-800"
+                    : dark() ? "flex-row items-center rounded-[24] bg-slate-800" : "flex-row items-center rounded-[24] bg-white"}
+                    style={{ width: width(), height: 60 }}>
+                    <AccentFill selected={!!tile.checked} />
+                    <View focusable onPress={() => tile.run?.()} class={focused(index, column())
+                      ? "h-full flex-row items-center gap-2 pl-3 rounded-[24] border-2 border-teal-500"
+                      : "h-full flex-row items-center gap-2 pl-3 rounded-[24] active:bg-teal-600"} style={{ width: room() }}>
+                      <Show when={icon()}>{name =>
+                        <View class="w-6 h-6 rounded-full bg-slate-100"><Icon name={name()} size={24} /></View>
+                      }</Show>
+                      <View class="flex-col justify-center">
+                        <Text class={tile.checked || dark() ? "text-sm font-bold text-white" : "text-sm font-bold text-slate-900"}>
+                          {clip(tile.title, room() - (icon() ? 50 : 20))}
+                        </Text>
+                        <Show when={tile.value || tile.checked != null}>
+                          <Text class={tile.checked || dark() ? "text-xs text-white" : "text-xs text-slate-700"}>
+                            {clip(tile.value || (tile.checked ? "On" : "Off"), room() - (icon() ? 50 : 20), "text-xs")}
+                          </Text>
+                        </Show>
+                      </View>
+                    </View>
+                    <Show when={hasNetworks(tile)}>
+                      <TouchButton label=">" selected={focused(index, column() + 1)} onPress={() => setDetail("networks")} />
+                    </Show>
+                  </View>
+                );
+              }}</For>
+              <Show when={slider()} keyed>{kind => {
+                const value = () => drag()?.kind === kind ? drag()!.value : state()[kind]!;
+                const thumb = () => Math.round((trackWidth(kind) - 20) * value() / 100);
+                return (
+                  <View class={focused(index) ? "w-full flex-row items-center rounded-[24] border-2 border-teal-500"
+                    : "w-full flex-row items-center"} style={{ height: 60 }}>
+                    <View class="flex-col justify-center pl-2 h-full" style={{ width: trackLeft() - props.left }}
+                      focusable={kind === "volume" && state().canControlSystem}
+                      onPress={() => kind === "volume" && state().canControlSystem && request({ setMuted: !state().muted })}>
+                      <Text class={dark() ? "text-sm font-bold text-white" : "text-sm font-bold text-slate-900"}>
+                        {kind === "brightness" ? "Brightness" : state().muted ? "Muted" : "Volume"}
+                      </Text>
+                      <Text class={dark() ? "text-sm text-white" : "text-sm text-slate-700"}>{value() + "%"}</Text>
+                    </View>
+                    <View focusable={state().canControlSystem} class="h-12 flex-col justify-center" style={{ width: trackWidth(kind) }}
+                      onPress={() => state().canControlSystem && change(kind, tap)}>
+                      <View class={dark() ? "w-full h-3 rounded-[6] bg-slate-600" : "w-full h-3 rounded-[6] bg-slate-200"}>
+                        <View class={state().canControlSystem ? "h-3 rounded-[6] bg-teal-700" : "h-3 rounded-[6] bg-slate-400"}
+                          style={{ width: state().canControlSystem ? thumb() + 10 : Math.round(trackWidth(kind) * value() / 100) }}>
+                          <AccentFill selected={state().canControlSystem} radius={6} />
+                        </View>
+                      </View>
+                      <Show when={state().canControlSystem}>
+                        <View class="absolute left-0 top-3 w-5 h-6 rounded-full bg-teal-800"
+                          style={{ translateX: thumb() }}>
+                          <AccentFill selected radius={10} />
+                        </View>
+                      </Show>
+                    </View>
+                    <Show when={kind === "volume" && hasOutputs()}>
+                      <TouchButton label=">" selected={focused(index, 1)} onPress={() => setDetail("outputs")} />
+                    </Show>
+                  </View>
+                );
+              }}</Show>
+            </View>
+          );
+        }} />
+        <View class="w-full flex-row items-center justify-between" style={{ height: 60 }}>
+          <Text class={dark() ? "text-xs text-white" : "text-xs text-slate-700"}>
+            {clip(status(), props.width - 90 - (footer().length - 1) * 74, "text-xs")}
+          </Text>
+          <View class="flex-row items-center">
+            <For each={footer()}>{(button, i) =>
+              <TouchButton label={button.title} selected={focused(-1, i())} onPress={() => button.run?.()} />
+            }</For>
+          </View>
+        </View>
+      </View>
+    </Show>
+  );
 }
 
 function displaySettings(screen: Display): Option[] {
@@ -251,6 +456,85 @@ export function PenTools(props: Area) {
     return rows;
   });
   return <Options {...props} items={items()} section="" />;
+}
+
+export function Capture(props: Area) {
+  const [annotate, setAnnotate] = createSignal(false);
+  const items = createMemo<Option[]>(() => {
+    const state = desktop()!;
+    if (!state.canAnnotate) return [{ title: "Screen capture is off" }];
+    const capture = (target: "screen" | "area" | { window: number }) => request({ screenshot: { target, annotate: annotate() } });
+    const rows: Option[] = [
+      { title: "Full screen", icon: "expand", run: () => capture("screen") },
+      { title: "Select area", icon: "workspace", run: () => capture("area") },
+    ];
+    const id = state.captureWindow;
+    if (id != null) rows.push({ title: "Active window", icon: "overview",
+      value: activeWorkspace()?.windows.find(w => w.id === id)?.title, run: () => capture({ window: id }) });
+    rows.push({ title: "Annotate", icon: "ink", checked: annotate(), value: annotate() ? "Open in Ink" : "Save to Pictures", run: () => setAnnotate(!annotate()) });
+    return rows;
+  });
+  return <Options {...props} items={items()} section="" />;
+}
+
+export function Shortcuts(props: Area) {
+  const [query, setQuery] = createSignal("");
+  const [cursor, setCursor] = createSignal(0);
+  const matches = createMemo(() => {
+    const state = desktop()!;
+    const entries = [
+      ["Launcher", "Super + Space"], ["Overview", "Super + Up"], ["Switch windows", "Alt + Tab"],
+      ["Switch in reverse", "Alt + Shift + Tab"], ["Previous / next desk", "Super + Left / Right"],
+      ["Move window to desk", "Super + Shift + Left / Right"], ["Snap left / right", "Alt + [ / ]"],
+      ["Window menu", "Alt + Space"], ["Maximize / restore", "Super + M"], ["Minimize", "Super + Down"],
+      ["Full screen", "Super + F"], ["Close window", "Alt + F4"], ["Toggle split", "Super + \\"],
+      ["Undo layout", "Super + Z"],
+      ["Quick settings", "Super + ,"], ["Notifications", "Super + N"], ["Settings", "Super + I"],
+      ["Personal Hub", "Super + H"], ["Show desktop", "Super + D"], ["Keyboard shortcuts", "Ctrl + Alt + /"],
+    ];
+    if (state.canLaunch) entries.push(["Open pinned app", "Super + 1 ... 8"]);
+    if (!state.rdpSession) entries.push(["Clipboard history", "Super + V"]);
+    if (state.canSearchFiles) entries.push(["Recent files", "Alt + Shift + M"]);
+    if (state.canAnnotate) entries.push(["Screen capture", "Print Screen"]);
+    if (state.apps.some(app => app.id === "winnerboard-ink")) entries.push(["Pen tools", "Super + P"]);
+    if (state.canLock) entries.push(["Lock", "Super + L"]);
+    const terms = query().trim().toLowerCase().split(/\s+/);
+    return entries.filter(entry => terms.every(term => entry.join(" ").toLowerCase().includes(term)));
+  });
+  const row = () => desktop()?.settings.largeText || props.width < 448 ? 64 : 52;
+  const field = textField(() => ({
+    id: "shortcut-filter", text: query(), limit: 48, x: props.left + Math.min(props.width - 40, 48 + query().length * 10), y: props.top + 12,
+  }), text => {
+    setQuery(text);
+    setCursor(0);
+    reveal(props, 56, row(), matches().length, 0);
+  });
+  onShellKey(key => {
+    if (field.key(key)) return;
+    setCursor(nextIndex(key, cursor(), matches().length));
+    reveal(props, 56, row(), matches().length, cursor());
+  });
+  return (
+    <View class="w-full flex-col">
+      <View class="h-14 w-full items-center">
+        <View class="w-full h-12 flex-row pl-4 gap-2 items-center rounded-[24] bg-white">
+          <Icon name="search" size={22} />
+          <Text class="text-base text-slate-800">{clip(query() + field.composing() || "Search shortcuts", props.width - 60, "text-base")}</Text>
+        </View>
+      </View>
+      <Show when={matches().length} fallback={<Text class={desktop()?.settings.dark ? "text-sm text-white" : "text-sm text-slate-800"}>No matches</Text>}>
+        <Rows {...props} top={props.top + 56} height={props.height - 56} row={row()} items={matches()} render={entry =>
+          <View class={row() === 52 ? "w-full flex-row justify-between px-3 items-center" : "w-full flex-col justify-center px-3 items-start"}
+            style={{ height: row() - 4 }}>
+            <Show when={entry === matches()[cursor()]}><View class="absolute inset-0 bg-teal-100 rounded-[16]" /></Show>
+            <AccentFill tint selected={entry === matches()[cursor()]} radius={16} />
+            <Text class={desktop()?.settings.dark && entry !== matches()[cursor()] ? "text-sm font-bold text-white" : "text-sm font-bold text-slate-900"}>{entry[0]}</Text>
+            <Text class={desktop()?.settings.dark && entry !== matches()[cursor()] ? "text-sm text-slate-100" : "text-sm text-slate-700"}>{entry[1]}</Text>
+          </View>
+        } />
+      </Show>
+    </View>
+  );
 }
 
 function settingsMenu(display?: number) {
@@ -400,6 +684,7 @@ function settingsMenu(display?: number) {
       case "Desks & shelf": {
         const rows: Option[] = [
           { title: "Manage desks", run: () => showPage("desks") },
+          { title: "Auto-hide shelf", checked: s.autoHideShelf, run: () => request({ autoHideShelf: !s.autoHideShelf }) },
           { title: "Vertical desks", checked: s.vertical, run: () => request({ setVertical: !s.vertical }) },
           { title: "Desk grid", value: s.grid ? s.grid + " columns" : "Off", step: d => request({ setGrid: cycle([0, 2, 3, 4], s.grid, d) }) },
           { title: "Undo last layout", run: () => request("undoLayout") },
@@ -469,6 +754,8 @@ function settingsMenu(display?: number) {
       }
       default: return [
         ...sections.map(item => ({ ...item, run: () => setSection(item.title) })),
+        { title: "Keyboard shortcuts", value: "Ctrl + Alt + /", run: () => showPage("shortcuts") },
+        ...state.rdpSession ? [] : [{ title: "Clipboard history", value: "Super + V", run: () => showPage("clipboard") }],
         ...state.agent ? [{ title: "Agent access", value: state.agent.allowed ? "Connected" : "Review request", run: () => setSection("Agent access") }] : [],
         ...state.canAnnotate ? [{ title: "Pen tools", run: () => showPage("pen") }] : [],
         ...state.rdpSession ? [] : [
@@ -521,6 +808,31 @@ export function Settings(props: Area) {
 }
 
 export function Desks(props: Area) {
+  const [saved, setSaved] = createSignal(false);
+  const [deleting, setDeleting] = createSignal<number>();
+  const templates = createMemo<Option[]>(() => {
+    const rows: Option[] = [];
+    const desk = activeWorkspace();
+    if (desk && desk.windows.some(window => window.desktopId) && (desktop()?.savedDesks.length ?? 0) < 6) {
+      rows.push({ title: "Save current desk", value: desk.name, icon: "desks", run: () => request("saveDesk") });
+    }
+    const desks = desktop()?.savedDesks ?? [];
+    for (let index = desks.length - 1; index >= 0; index--) {
+      const [name, size] = desks[index];
+      const count = desks.slice(0, index + 1).filter(desk => desk[0] === name).length;
+      const title = count > 1 ? name + " (" + count + ")" : name;
+      const confirm = deleting() === index;
+      rows.push({
+        title: confirm ? "Delete " + title + "?" : title, value: confirm ? "Select again to delete" : size + (size === 1 ? " app window" : " app windows"),
+        run: () => {
+          if (confirm) { request({ deleteSavedDesk: index }); setDeleting(undefined); }
+          else request({ restoreDesk: index });
+        },
+        action: { icon: "close", run: () => setDeleting(confirm ? undefined : index) },
+      });
+    }
+    return rows.length ? rows : [{ title: "No saved desks" }];
+  });
   const [index, setIndex] = createSignal(workspaces().findIndex(w => w.id === activeWorkspace()?.id));
   const [edit, setEdit] = createSignal<number>();
   const [name, setName] = createSignal("");
@@ -548,6 +860,7 @@ export function Desks(props: Area) {
     y: props.top + 12, limit: 40,
   }, setName);
   onShellKey(key => {
+    if (key === "s" && edit() == null && desktop()?.canLaunch) return setSaved(true);
     if (edit() != null) {
       if (key === "Enter") save();
       else field.key(key);
@@ -568,53 +881,59 @@ export function Desks(props: Area) {
   };
   return (
     <View class="w-full flex-col" style={{ height: props.height }}>
-      <Show when={edit() != null} fallback={
-        <View class="w-full flex-row justify-between items-center" style={{ height: 52 }}>
-          <View class="bg-white rounded-[24]"><TouchButton label="Undo" onPress={() => request("undoLayout")} /></View>
-          <Show when={workspaces().length < 16}><TouchButton label="New desk" selected onPress={() => start(0)} /></Show>
-        </View>
-      }>
-        <View class="w-full h-12 flex-row items-center justify-between pl-3 bg-white rounded-[24]">
-          <Text class="text-base text-slate-900">{clip(name() + field.composing() || "Desk name", props.width - 96, "text-base")}</Text>
-          <TouchButton label="Save" selected onPress={save} />
-        </View>
-        <View class="w-full flex-row items-center justify-between" style={{ height: 56 }}>
-          <View class="flex-row bg-white rounded-[24]">
-            <TouchButton label="Cancel" onPress={() => setEdit(undefined)} />
-            <Show when={edit()}>
-              <TouchButton label="&lt;" onPress={() => reorder(-1)} />
-              <TouchButton label="&gt;" onPress={() => reorder(1)} />
+      <Show when={saved()}>
+        <Options {...props} section="Saved desks" items={templates()} back={() => { setDeleting(undefined); setSaved(false); }} />
+      </Show>
+      <Show when={!saved()}>
+        <Show when={edit() != null} fallback={
+          <View class="w-full flex-row justify-between items-center" style={{ height: 52 }}>
+            <View class="bg-white rounded-[24]"><TouchButton label="Undo" onPress={() => request("undoLayout")} /></View>
+            <Show when={desktop()?.canLaunch}><TouchButton label="Saved" onPress={() => setSaved(true)} /></Show>
+            <Show when={workspaces().length < 16}><TouchButton label="New desk" selected onPress={() => start(0)} /></Show>
+          </View>
+        }>
+          <View class="w-full h-12 flex-row items-center justify-between pl-3 bg-white rounded-[24]">
+            <Text class="text-base text-slate-900">{clip(name() + field.composing() || "Desk name", props.width - 96, "text-base")}</Text>
+            <TouchButton label="Save" selected onPress={save} />
+          </View>
+          <View class="w-full flex-row items-center justify-between" style={{ height: 56 }}>
+            <View class="flex-row bg-white rounded-[24]">
+              <TouchButton label="Cancel" onPress={() => setEdit(undefined)} />
+              <Show when={edit()}>
+                <TouchButton label="&lt;" onPress={() => reorder(-1)} />
+                <TouchButton label="&gt;" onPress={() => reorder(1)} />
+              </Show>
+            </View>
+            <Show when={edit() && !owner(edit()!) && canMerge()}>
+              <TouchButton selected label={confirm() ? "Confirm" : "Merge"} onPress={() => {
+                if (!confirm()) return setConfirm(true);
+                request({ removeDesk: edit()! });
+                setEdit(undefined);
+              }} />
             </Show>
           </View>
-          <Show when={edit() && !owner(edit()!) && canMerge()}>
-            <TouchButton selected label={confirm() ? "Confirm" : "Merge"} onPress={() => {
-              if (!confirm()) return setConfirm(true);
-              request({ removeDesk: edit()! });
-              setEdit(undefined);
-            }} />
-          </Show>
-        </View>
-      </Show>
-      <Rows {...props} items={workspaces()} height={props.height - header()} top={props.top + header()} row={68}
-        render={w => (
-          <View class={w === workspaces()[selected()] || w.id === edit()
-            ? "w-full flex-row h-16 justify-between items-center rounded-[16] bg-teal-100"
-            : "w-full flex-row h-16 justify-between items-center rounded-[16] bg-white"}>
-            <View focusable onPress={() => owner(w.id) ? showPage("settings") : activateWorkspace(w)}
-              class="h-full flex-row items-center pl-3 gap-2" style={{ width: props.width - 78 }}>
-              <Show when={activeWorkspace()?.id === w.id}><Icon name="check" size={20} /></Show>
-              <View class="flex-col">
-                <Text class={desktop()?.settings.largeText ? "text-lg font-bold text-slate-900" : "text-base font-bold text-slate-900"}>
-                  {clip(w.name, props.width - 128, desktop()?.settings.largeText ? "text-lg font-bold" : "text-base font-bold")}
-                </Text>
-                <Text class="text-sm text-slate-700">
-                  {(owner(w.id) ? "WB-" + owner(w.id)?.id + " / " : "") + w.windows.length + (w.windows.length === 1 ? " window" : " windows")}
-                </Text>
+        </Show>
+        <Rows {...props} items={workspaces()} height={props.height - header()} top={props.top + header()} row={68}
+          render={w => (
+            <View class={w === workspaces()[selected()] || w.id === edit()
+              ? "w-full flex-row h-16 justify-between items-center rounded-[16] bg-teal-100"
+              : "w-full flex-row h-16 justify-between items-center rounded-[16] bg-white"}>
+              <View focusable onPress={() => owner(w.id) ? showPage("settings") : activateWorkspace(w)}
+                class="h-full flex-row items-center pl-3 gap-2" style={{ width: props.width - 78 }}>
+                <Show when={activeWorkspace()?.id === w.id}><Icon name="check" size={20} /></Show>
+                <View class="flex-col">
+                  <Text class={desktop()?.settings.largeText ? "text-lg font-bold text-slate-900" : "text-base font-bold text-slate-900"}>
+                    {clip(w.name, props.width - 128, desktop()?.settings.largeText ? "text-lg font-bold" : "text-base font-bold")}
+                  </Text>
+                  <Text class="text-sm text-slate-700">
+                    {(owner(w.id) ? "WB-" + owner(w.id)?.id + " / " : "") + w.windows.length + (w.windows.length === 1 ? " window" : " windows")}
+                  </Text>
+                </View>
               </View>
+              <TouchButton label="Edit" onPress={() => start(w.id)} />
             </View>
-            <TouchButton label="Edit" onPress={() => start(w.id)} />
-          </View>
-        )} />
+          )} />
+      </Show>
     </View>
   );
 }

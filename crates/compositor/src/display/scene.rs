@@ -99,7 +99,7 @@ where
         || state.reduce_motion_at(viewport.size.w)
         || (primary
             && !state.windows_visible()
-            && (!state.desktop.page.is_panel() || state.home)
+            && (state.panel_clip.is_none() || state.home)
             && !state.transition_to_overview()
             && !state.transitions.home)
     {

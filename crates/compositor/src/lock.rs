@@ -121,6 +121,7 @@ impl SessionLockHandler for State {
         self.redraw |= self.power.wake();
         self.stop_remote();
         self.disconnect_clipboard_client();
+        self.clear_clip_history();
         self.clear_clipboard_selection();
         if !self.lock.active() && !self.windows_visible() {
             self.lock.shell_focus = self.seat.get_keyboard().unwrap().current_focus();

@@ -4,7 +4,6 @@ use std::{
     fs,
     io::Read,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::PathBuf,
     time::SystemTime,
 };
 
@@ -12,11 +11,12 @@ pub struct Annotation {
     pub image: ImageSurface,
     pub crop: [i32; 4],
     pub selecting: bool,
+    pub save_only: bool,
     pub status: &'static str,
 }
 
 impl Annotation {
-    pub fn receive(w: i32, h: i32, selecting: bool) -> Result<Self> {
+    pub fn receive(w: i32, h: i32, selecting: bool, save_only: bool) -> Result<Self> {
         if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) {
             return Err("invalid screenshot dimensions".into());
         }
@@ -30,16 +30,21 @@ impl Annotation {
             image: ImageSurface::create_for_data(pixels, Format::Rgb24, w, h, w * 4)?,
             crop: [0, 0, w, h],
             selecting,
+            save_only,
             status: "Save",
         })
     }
 
-    pub fn export(&self, document: &Document) -> Result<PathBuf> {
-        let directory =
-            winnerboard_session::persistence::user_directory("XDG_PICTURES_DIR", "Pictures")?;
+    pub fn export(&self, document: &Document) -> Result<()> {
         let [_, _, w, h] = self.crop;
         let image = ImageSurface::create(Format::Rgb24, w, h)?;
         paint::content(document, &Context::new(&image)?)?;
+        self.save_png(&image)
+    }
+
+    pub fn save_png(&self, image: &ImageSurface) -> Result<()> {
+        let directory =
+            winnerboard_session::persistence::user_directory("XDG_PICTURES_DIR", "Pictures")?;
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -61,6 +66,11 @@ impl Annotation {
             let _ = fs::remove_file(&path);
             return Err(error.into());
         }
-        Ok(path)
+        if self.save_only {
+            println!("Saved {}", path.display());
+        } else {
+            eprintln!("Saved {}", path.display());
+        }
+        Ok(())
     }
 }

@@ -107,12 +107,7 @@ impl State {
         }
         self.frame_input.hover = time.map(|_| hit.clone());
         self.frame_input.press = Some(Press {
-            before: hit
-                .window
-                .user_data()
-                .get::<Placement>()
-                .unwrap()
-                .drag_start(),
+            before: self.wm.drag_start(&hit.window),
             hit,
             start: point,
             original,
@@ -125,6 +120,13 @@ impl State {
     }
 
     pub(crate) fn refresh_frame_hover(&mut self) {
+        if self
+            .frame_input
+            .pressed()
+            .is_some_and(|hit| hit.part == Part::Divider && self.wm.divider(&hit.window).is_none())
+        {
+            self.cancel_frame();
+        }
         if self.input.pointer_active && !self.frame_input.active() && self.menu.is_none() {
             self.frame_motion(self.seat.get_pointer().unwrap().current_location());
         }
@@ -140,7 +142,8 @@ impl State {
             (hit.window.alive()
                 && self.focused_window_id()
                     == Some(hit.window.user_data().get::<Placement>().unwrap().id)
-                && desk.space.elements().next_back() == Some(&hit.window))
+                && desk.space.elements().next_back() == Some(&hit.window)
+                && (hit.part != Part::Divider || self.wm.divider(&hit.window).is_some()))
             .then_some((desk.origin, desk.area))
         });
         if self.frame_input.active() && desk.is_none() {
@@ -208,6 +211,14 @@ impl State {
                         self.redraw |= self.wm.move_floating(&press.hit.window, rect.loc);
                     }
                 }
+                Part::Divider => {
+                    rect.loc.x += offset.x;
+                    if rect != press.current && self.wm.resize_group(&press.before, offset.x, false)
+                    {
+                        press.dragging = true;
+                        self.redraw = true;
+                    }
+                }
                 Part::Resize(edge) => {
                     use ResizeEdge::*;
                     match edge {
@@ -257,12 +268,21 @@ impl State {
 
     fn finish_frame_press(&mut self) -> Option<Press> {
         let press = self.take_frame_press()?;
-        if press.dragging
-            && let Part::Resize(edge) = press.hit.part
-            && press.hit.window.alive()
-        {
-            self.wm
-                .resize_floating(&press.hit.window, press.current, edge, true);
+        if press.dragging && press.hit.window.alive() {
+            match press.hit.part {
+                Part::Resize(edge) => {
+                    self.wm
+                        .resize_floating(&press.hit.window, press.current, edge, true);
+                }
+                Part::Divider => {
+                    self.wm.resize_group(
+                        &press.before,
+                        press.current.loc.x - press.original.loc.x,
+                        true,
+                    );
+                }
+                _ => {}
+            }
         }
         Some(press)
     }
@@ -313,7 +333,7 @@ impl State {
                     self.frame_input.click = Some((id, point, time));
                 }
             }
-            Part::Resize(_) => {}
+            Part::Resize(_) | Part::Divider => {}
         }
         self.frame_input.hover = self.frame_hit(point);
     }
@@ -321,6 +341,9 @@ impl State {
     pub(crate) fn cancel_frame(&mut self) {
         self.finish_frame_press();
         self.clear_frame_feedback();
+        if self.lock.active() {
+            self.cancel_snap_suggestion();
+        }
     }
 
     pub(crate) fn undo_frame(&mut self) {
@@ -328,7 +351,11 @@ impl State {
             && press.dragging
             && press.hit.window.alive()
         {
-            self.wm.undo_drag(press.hit.window, press.before);
+            if press.hit.part == Part::Divider {
+                self.wm.resize_group(&press.before, 0, true);
+            } else {
+                self.wm.undo_drag(press.hit.window, press.before);
+            }
         }
         self.clear_frame_feedback();
     }

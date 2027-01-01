@@ -123,8 +123,12 @@ impl Document {
         if let Some(image) = &self.annotation {
             let [_, _, w, h] = image.crop.map(f64::from);
             let [vw, vh] = self.viewport.map(f64::from);
-            self.scale = (vw / w).min((vh - 48.).max(1.) / h);
-            self.offset = [(vw - w * self.scale) / 2., (vh + 48. - h * self.scale) / 2.];
+            let toolbar = if image.save_only { 0. } else { 48. };
+            self.scale = (vw / w).min((vh - toolbar).max(1.) / h);
+            self.offset = [
+                (vw - w * self.scale) / 2.,
+                (vh + toolbar - h * self.scale) / 2.,
+            ];
         } else {
             self.scale = 1.;
             self.offset = [0.; 2];
@@ -133,6 +137,10 @@ impl Document {
 
     pub fn selecting(&self) -> bool {
         self.annotation.as_ref().is_some_and(|a| a.selecting)
+    }
+
+    pub fn save_only(&self) -> bool {
+        self.annotation.as_ref().is_some_and(|a| a.save_only)
     }
 
     pub fn selection(&self) -> Option<[i32; 4]> {
@@ -163,6 +171,9 @@ impl Document {
 
     pub fn begin(&mut self, sample: Sample, eraser: bool) {
         if let Some(a) = &mut self.annotation {
+            if a.save_only && !a.selecting {
+                return;
+            }
             a.status = "Save";
         }
         self.finish();
@@ -303,14 +314,11 @@ impl Document {
 
     pub fn save(&mut self) {
         if let Some(a) = &self.annotation {
-            if a.selecting {
+            if a.selecting || a.save_only {
                 return;
             }
             let status = match a.export(self) {
-                Ok(path) => {
-                    eprintln!("Saved {}", path.display());
-                    "Saved"
-                }
+                Ok(()) => "Saved",
                 Err(error) => {
                     eprintln!("Screenshot: {error}");
                     "Failed"

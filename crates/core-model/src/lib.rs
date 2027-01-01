@@ -149,6 +149,10 @@ pub struct Window {
     pub minimized: bool,
     pub fullscreen: bool,
     pub can_maximize: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partner: Option<WindowId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<[i32; 4]>,
     pub title: String,
 }
 
@@ -178,6 +182,11 @@ pub enum Page {
     Desktop,
     Home,
     Launcher,
+    ShelfMenu,
+    Clipboard,
+    Files,
+    Shortcuts,
+    Capture,
     Overview,
     Desks,
     Hub,
@@ -192,6 +201,11 @@ impl Page {
         match self {
             Self::Desktop | Self::Home | Self::Overview => false,
             Self::Launcher
+            | Self::ShelfMenu
+            | Self::Clipboard
+            | Self::Files
+            | Self::Shortcuts
+            | Self::Capture
             | Self::Desks
             | Self::Hub
             | Self::Controls
@@ -214,6 +228,14 @@ pub struct App {
     pub icon: Option<String>,
     pub keywords: String,
     pub startup_class: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CaptureTarget {
+    Screen,
+    Area,
+    Window(WindowId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +264,8 @@ pub struct Document {
     pub id: u32,
     pub name: String,
     pub folder: String,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,6 +292,10 @@ pub enum ServiceAccess {
 #[serde(rename_all = "camelCase")]
 pub struct SystemStatus {
     pub wifi: Option<bool>,
+    #[serde(default)]
+    pub networks: Vec<(String, bool)>,
+    #[serde(default)]
+    pub outputs: Vec<(String, bool)>,
     pub bluetooth: Option<bool>,
     pub power_saver: Option<bool>,
     pub suspend: bool,
@@ -429,6 +457,7 @@ pub struct Settings {
     pub overview_delay: u16,
     pub fullscreen_gestures: bool,
     pub pin_hub: bool,
+    pub auto_hide_shelf: bool,
     pub scroll_speed: u16,
     pub mouse_scroll_speed: u16,
     pub pinned: Vec<String>,
@@ -467,6 +496,7 @@ impl Default for Settings {
             overview_delay: 300,
             fullscreen_gestures: true,
             pin_hub: false,
+            auto_hide_shelf: false,
             scroll_speed: 100,
             mouse_scroll_speed: 100,
             pinned: Vec::new(),
@@ -516,13 +546,25 @@ pub struct Desktop {
     pub components: Vec<components::Component>,
     pub components_available: bool,
     pub can_annotate: bool,
-    pub annotation_request: Option<u32>,
+    pub capture_window: Option<WindowId>,
+    #[serde(rename = "annotationRequest")]
+    pub frame_request: Option<u32>,
     pub keyboard_height: i32,
+    #[serde(default)]
+    pub shelf_hidden: bool,
     pub page: Page,
+    pub switcher: Option<(Vec<WindowId>, WindowId)>,
+    pub snap_suggestion: Option<(WindowId, bool, Vec<WindowId>)>,
     pub previews: bool,
     pub settings: Settings,
     pub apps: Vec<App>,
     pub app_page: Option<AppPage>,
+    #[serde(default)]
+    pub frequent: Vec<String>,
+    #[serde(default)]
+    pub folders: Vec<(String, Vec<String>)>,
+    #[serde(default)]
+    pub saved_desks: Vec<(String, usize)>,
     pub notifications: Vec<Notice>,
     pub notifications_available: bool,
     pub battery: Option<u8>,
@@ -554,6 +596,10 @@ pub struct Desktop {
     pub rdp_session: bool,
     pub clipboard_available: bool,
     pub clipboard_service: bool,
+    #[serde(default)]
+    pub clipboard_history_enabled: bool,
+    #[serde(default)]
+    pub clipboard_history: Vec<(u32, String)>,
     pub can_drag_three: bool,
     pub pointers: Vec<PointerInfo>,
     pub message: Option<String>,
@@ -612,6 +658,8 @@ pub enum Action {
         workspace: WorkspaceId,
     },
     FocusWindow(WindowId),
+    PairWindow(WindowId),
+    UngroupWindow(WindowId),
     ShelfWindow(WindowId),
     ToggleMaximize(WindowId),
     ExitFullscreen(WindowId),
@@ -644,8 +692,25 @@ pub enum Action {
         query: String,
         index: usize,
     },
+    ArrangeApp {
+        id: String,
+        target: String,
+        group: bool,
+    },
+    RenameFolder {
+        id: String,
+        name: String,
+    },
+    RemoveFromFolder(String),
+    SaveDesk,
+    RestoreDesk(usize),
+    DeleteSavedDesk(usize),
     Search(String),
     OpenDocument(u32),
+    PinDocument {
+        id: u32,
+        pinned: bool,
+    },
     Compose(u32),
     RevokeAccess(ServiceAccess),
     RefreshHub,
@@ -684,6 +749,7 @@ pub enum Action {
     FullscreenGestures(bool),
     ResetGestures,
     PinHub(bool),
+    AutoHideShelf(bool),
     ScrollSpeed(u16),
     MouseScrollSpeed(u16),
     SetDeviceMode(DeviceMode),
@@ -695,6 +761,10 @@ pub enum Action {
     PressWidget(components::WidgetPress),
     Annotate {
         select: bool,
+    },
+    Screenshot {
+        target: CaptureTarget,
+        annotate: bool,
     },
     AcceptAgent(u32),
     RevokeAgent(u32),
@@ -712,6 +782,8 @@ pub enum Action {
     RecoverShell,
     RevokeClipboardService,
     SetWifi(bool),
+    ConnectNetwork(String),
+    SelectOutput(String),
     SetBluetooth(bool),
     SetPowerSaver(bool),
     Suspend,
@@ -742,6 +814,10 @@ pub enum Action {
     },
     StopSharing,
     SendClipboard,
+    ClipboardHistory(bool),
+    SelectClip(u32),
+    RemoveClip(u32),
+    ClearClipHistory,
     ReceiveClipboard,
 }
 

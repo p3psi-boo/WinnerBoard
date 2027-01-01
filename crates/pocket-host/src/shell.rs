@@ -214,6 +214,7 @@ impl Shell {
                             if matches!(
                                 command.action,
                                 Action::FocusWindow(_)
+                                    | Action::PairWindow(_)
                                     | Action::ShelfWindow(_)
                                     | Action::ShowPage(_)
                             ) && let Some((targets, true)) = commands.overview.take()
@@ -447,19 +448,19 @@ impl Shell {
         })
     }
 
-    pub fn annotation_request(&self) -> Option<u32> {
-        self.snapshot.as_ref()?.desktop.annotation_request
+    pub fn frame_request(&self) -> Option<u32> {
+        self.snapshot.as_ref()?.desktop.frame_request
     }
 
-    pub fn annotation_ready(&self, id: u32) -> crate::Result<()> {
+    pub fn frame_ready(&self, id: u32) -> crate::Result<()> {
         if let Some(snapshot) = &self.snapshot
-            && snapshot.desktop.annotation_request == Some(id)
+            && snapshot.desktop.frame_request == Some(id)
             && let Some(channel) = self.commands.channel.get()
         {
             channel.send(&serde_json::to_vec(&Command {
                 version: PROTOCOL_VERSION,
                 scope: snapshot.scope,
-                action: delta::HostAction::Annotation { id },
+                action: delta::HostAction::Frame { id },
             })?)?;
         }
         Ok(())
@@ -578,7 +579,11 @@ impl Shell {
         if let Some(Gesture::Pending(left, top)) = self.gesture {
             let dx = x - left;
             let dy = y - top;
-            if dx.hypot(dy) > 7. && !(touch && self.overview() && dy.abs() >= dx.abs()) {
+            if dx.hypot(dy) > 7.
+                && !(touch
+                    && matches!(self.page(), Some(Page::Overview | Page::Launcher))
+                    && dy.abs() >= dx.abs())
+            {
                 self.scroll.borrow_mut().stop();
                 self.gesture = Some(Gesture::Drag);
                 return true;

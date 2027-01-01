@@ -90,8 +90,10 @@ fn width(sample: &Sample) -> f64 {
 
 fn viewport(document: &Document, ctx: &Context, w: i32, h: i32) -> crate::Result<()> {
     ctx.save()?;
-    ctx.rectangle(0., 48., w.into(), (h - 48).into());
-    ctx.clip();
+    if !document.save_only() {
+        ctx.rectangle(0., 48., w.into(), (h - 48).into());
+        ctx.clip();
+    }
     ctx.translate(document.offset[0], document.offset[1]);
     ctx.scale(document.scale, document.scale);
     Ok(())
@@ -142,7 +144,15 @@ pub fn draw<'a>(
     canvas.strokes = document.completed().len();
     canvas.points = document.active().map_or(0, |stroke| stroke.points.len());
     let damage = if canvas.toolbar != toolbar || damage == [0, 0, w, h] {
-        draw_toolbar(document, &Context::new(&canvas.image)?, w)?;
+        let ctx = Context::new(&canvas.image)?;
+        if document.save_only() {
+            if document.active().is_none() {
+                ctx.translate(0., (h - 48).into());
+                draw_toolbar(document, &ctx, w)?;
+            }
+        } else {
+            draw_toolbar(document, &ctx, w)?;
+        }
         canvas.toolbar = toolbar;
         [0, 0, w, h]
     } else {
@@ -238,10 +248,10 @@ fn draw_toolbar(document: &Document, ctx: &Context, w: i32) -> crate::Result<()>
         &zoom,
         document.annotation.as_ref().map_or("", |a| a.status),
     ];
-    let titles = if document.selecting() {
-        &["Drag to select an area"][..]
-    } else {
-        &titles[..document.cells() as usize]
+    let titles = match &document.annotation {
+        Some(a) if a.selecting && a.save_only => &["Drag to capture · Tap to cancel"][..],
+        Some(a) if a.selecting => &["Drag to select an area to annotate"][..],
+        _ => &titles[..document.cells() as usize],
     };
     for (i, title) in titles.iter().enumerate() {
         let selected = match i {
@@ -312,11 +322,16 @@ fn layer<'a>(
             ctx.paint()?;
         }
         if a.selecting {
-            if let Some(rect) = document.selection() {
-                let [left, top, width, height] = rect.map(f64::from);
+            let selection = document.selection().map(|rect| rect.map(f64::from));
+            ctx.rectangle(0., 0., w, h);
+            if let Some([left, top, width, height]) = selection {
                 ctx.rectangle(left, top, width, height);
-                ctx.set_source_rgba(0.07, 0.36, 0.35, 0.25);
-                ctx.fill_preserve()?;
+            }
+            ctx.set_fill_rule(pangocairo::cairo::FillRule::EvenOdd);
+            ctx.set_source_rgba(0.08, 0.20, 0.29, 0.36);
+            ctx.fill()?;
+            if let Some([left, top, width, height]) = selection {
+                ctx.rectangle(left, top, width, height);
                 ctx.set_source_rgb(0.07, 0.36, 0.35);
                 ctx.set_line_width(2. / document.scale);
                 ctx.stroke()?;

@@ -55,6 +55,13 @@ impl Transitions {
             .map(|entry| entry.1)
     }
 
+    pub(crate) fn shelf_at(&self, point: Point<f64, Logical>) -> Option<WindowId> {
+        self.shelf
+            .iter()
+            .find(|(_, rect)| rect.to_f64().contains(point))
+            .map(|(id, _)| *id)
+    }
+
     pub fn overview(&self, id: WindowId) -> Option<Rect> {
         self.overview
             .as_ref()?
@@ -67,6 +74,7 @@ impl Transitions {
 impl State {
     pub(crate) fn transition_to_overview(&self) -> bool {
         self.desktop.page == Page::Overview
+            && self.panel_clip.is_none()
             && self.desktop.previews
             && !self.reduce_motion()
             && (self.shared_overview() || self.transitions.overview_deadline.is_some())

@@ -1,4 +1,7 @@
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    time::{Duration, Instant},
+};
 
 use smithay::{
     desktop::{Space, Window},
@@ -20,8 +23,16 @@ use winnerboard_core::{
 };
 
 use crate::{State, animation::Slide, protocol::decoration_height};
-use winnerboard_session::{SavedWindow, persistence::WORKSPACES};
+use winnerboard_session::{
+    Request, SavedWindow,
+    persistence::{DeskTemplate, WORKSPACES},
+};
 use xdg_toplevel::ResizeEdge;
+
+mod snap;
+use snap::{SnapGroup, SnapSuggestion};
+
+const MAX_DESKS: usize = 16;
 
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Mode {
@@ -46,15 +57,23 @@ impl From<&SavedWindow> for Mode {
     }
 }
 
-fn fits(surface: &ToplevelSurface, size: Size<i32, Logical>) -> bool {
+fn widths(surface: &ToplevelSurface, height: i32) -> Option<std::ops::RangeInclusive<i32>> {
     with_states(surface.wl_surface(), |states| {
         let limits = *states.cached_state.get::<SurfaceCachedState>().current();
-        (limits.min_size != limits.max_size || limits.max_size.w == 0 || limits.max_size.h == 0)
-            && size.w >= limits.min_size.w
-            && size.h >= limits.min_size.h
-            && (limits.max_size.w == 0 || size.w <= limits.max_size.w)
-            && (limits.max_size.h == 0 || size.h <= limits.max_size.h)
+        let max = limits.max_size;
+        ((limits.min_size != max || max.w == 0 || max.h == 0)
+            && height >= limits.min_size.h
+            && (max.h == 0 || height <= max.h))
+            .then_some(limits.min_size.w..=if max.w == 0 { i32::MAX } else { max.w })
     })
+}
+
+fn fits(surface: &ToplevelSurface, size: Size<i32, Logical>) -> bool {
+    widths(surface, size.h).is_some_and(|widths| widths.contains(&size.w))
+}
+
+fn min_resize_width(top: i32) -> i32 {
+    if top > 0 { 180 } else { 96 }
 }
 
 pub(crate) fn tiled(surface: &ToplevelSurface) -> bool {
@@ -75,6 +94,7 @@ pub(crate) struct DragStart {
     mode: Mode,
     origin: Point<i32, Logical>,
     size: Option<Size<i32, Logical>>,
+    group: Option<SnapGroup>,
 }
 
 impl Placement {
@@ -84,14 +104,6 @@ impl Placement {
             .get()
             .filter(|_| self.use_slot.get() && !mode.fullscreen && !mode.maximized)
             .map(|(slot, _)| slot)
-    }
-
-    pub(crate) fn drag_start(&self) -> DragStart {
-        DragStart {
-            mode: self.mode.get(),
-            origin: self.floating_origin.get(),
-            size: self.floating_size.get(),
-        }
     }
 }
 
@@ -113,8 +125,8 @@ pub struct Placement {
 }
 
 enum Undo {
-    Layout(WorkspaceId, Layout),
-    Move(WindowId, WorkspaceId),
+    Layout(WorkspaceId, Layout, Vec<SnapGroup>),
+    Move(WindowId, WorkspaceId, Option<SnapGroup>),
     Rename(WorkspaceId, String),
     Reorder(WorkspaceId, usize),
     Merge(RemovedDesk),
@@ -124,6 +136,7 @@ struct RemovedDesk {
     desk: (WorkspaceId, String),
     index: usize,
     layout: Layout,
+    groups: Vec<SnapGroup>,
     first_column: usize,
     target: WorkspaceId,
     active: bool,
@@ -163,7 +176,9 @@ struct Desk {
     first_column: usize,
     restore_column: Option<usize>,
     pending_ids: Vec<u32>,
+    pending_groups: Vec<SnapGroup>,
     layout: Layout,
+    groups: Vec<SnapGroup>,
     space: Space<Window>,
     minimized: Vec<Window>,
 }
@@ -178,7 +193,9 @@ impl Desk {
             first_column: 0,
             restore_column: None,
             pending_ids: Vec::new(),
+            pending_groups: Vec::new(),
             layout,
+            groups: Vec::new(),
             space: Space::default(),
             minimized: Vec::new(),
         }
@@ -190,7 +207,8 @@ pub struct WindowManager {
     pub slide: Slide,
     pub changed: bool,
     viewport: Size<i32, Logical>,
-    shelf_height: i32,
+    pub(crate) shelf_height: i32,
+    auto_hide_shelf: bool,
     keyboard_height: i32,
     hub_width: i32,
     tile_rules: Vec<TileRule>,
@@ -202,6 +220,8 @@ pub struct WindowManager {
     undo: Option<Undo>,
     active: usize,
     next_window: u32,
+    restoring_desk: Option<(WorkspaceId, Instant)>,
+    suggestion: Option<SnapSuggestion>,
 }
 
 impl WindowManager {
@@ -221,6 +241,7 @@ impl WindowManager {
             changed: true,
             viewport: crate::occlusion::usable(output).size,
             shelf_height: 80,
+            auto_hide_shelf: false,
             keyboard_height: 0,
             hub_width: 0,
             tile_rules: Vec::new(),
@@ -235,6 +256,8 @@ impl WindowManager {
             undo: None,
             active: 0,
             next_window: 1,
+            restoring_desk: None,
+            suggestion: None,
         }
     }
 
@@ -243,7 +266,7 @@ impl WindowManager {
         desks: Vec<(WorkspaceId, String)>,
         layouts: Vec<Layout>,
     ) {
-        if !(1..=16).contains(&desks.len())
+        if !(1..=MAX_DESKS).contains(&desks.len())
             || desks.iter().enumerate().any(|(i, (id, name))| {
                 id.0 == 0
                     || name.trim().is_empty()
@@ -268,6 +291,7 @@ impl WindowManager {
             .max(1);
         self.desks = desks;
         self.undo = None;
+        self.suggestion = None;
         self.changed = true;
     }
 
@@ -299,7 +323,9 @@ impl WindowManager {
     }
 
     pub fn add_desk(&mut self, name: String) -> Option<WorkspaceId> {
-        if self.desks.len() >= 16 || name.chars().count() > 40 || name.chars().any(char::is_control)
+        if self.desks.len() >= MAX_DESKS
+            || name.chars().count() > 40
+            || name.chars().any(char::is_control)
         {
             return None;
         }
@@ -335,6 +361,7 @@ impl WindowManager {
         let space = &mut self.states[index].space;
         let previous = space.outputs().next().cloned();
         if previous.as_ref() != output {
+            self.suggestion.take_if(|suggestion| suggestion.desk == id);
             if let Some(previous) = previous {
                 space.unmap_output(&previous);
                 space.refresh();
@@ -352,9 +379,15 @@ impl WindowManager {
     }
 
     pub fn refresh_desks(&mut self) {
-        for desk in &mut self.states {
-            if desk.space.outputs().next().is_some() {
-                desk.space.refresh();
+        for index in 0..self.states.len() {
+            let space = &mut self.states[index].space;
+            if space.outputs().next().is_some() {
+                let count = space.elements().len();
+                space.refresh();
+                if space.elements().len() != count {
+                    self.layout(index);
+                    self.changed = true;
+                }
             }
         }
     }
@@ -392,14 +425,23 @@ impl WindowManager {
     }
 
     fn avoids_overlay(&self, index: usize) -> bool {
-        (self.hub_width > 0 || self.keyboard_height > self.shelf_height) && self.on_primary(index)
+        (self.hub_width > 0 || self.keyboard_height > self.shelf_reserve())
+            && self.on_primary(index)
+    }
+
+    fn shelf_reserve(&self) -> i32 {
+        if self.auto_hide_shelf {
+            3
+        } else {
+            self.shelf_height
+        }
     }
 
     fn area_above(&self, index: usize, height: i32) -> Size<i32, Logical> {
         let mut size = self.viewport_at(index);
         if self.on_primary(index) {
             size.w = (size.w - self.hub_width).max(1);
-            size.h = (size.h - self.shelf_height.max(height)).max(1);
+            size.h = (size.h - self.shelf_reserve().max(height)).max(1);
         }
         size
     }
@@ -687,7 +729,7 @@ impl WindowManager {
         let limits = with_states(surface.wl_surface(), |states| {
             *states.cached_state.get::<SurfaceCachedState>().current()
         });
-        if self.keyboard_height > self.shelf_height && self.on_primary(index) {
+        if self.keyboard_height > self.shelf_reserve() && self.on_primary(index) {
             let normal = self.area_above(index, 0).h - decoration_height(surface);
             area.h = area.h.max(limits.min_size.h.min(normal));
         }
@@ -828,9 +870,10 @@ impl WindowManager {
         placement.mode.set(start.mode);
         placement.floating_origin.set(start.origin);
         placement.floating_size.set(start.size);
-        let ids = self.ordered_ids(index);
-        self.layout_window(index, window, &ids, true);
-        self.changed = true;
+        if let Some(group) = start.group {
+            self.states[index].restore_group(group);
+        }
+        self.mode_changed(index, window);
     }
 
     pub fn move_floating(&mut self, window: &Window, origin: Point<i32, Logical>) -> bool {
@@ -910,7 +953,7 @@ impl WindowManager {
         let size = Size::from((
             clamp(
                 rect.size.w,
-                limits.min_size.w.max(if area.loc.y > 0 { 180 } else { 96 }),
+                limits.min_size.w.max(min_resize_width(area.loc.y)),
                 limits.max_size.w,
                 if left {
                     right.min(area.size.w)
@@ -969,6 +1012,10 @@ impl WindowManager {
         let Some(index) = self.mapped_index(window) else {
             return;
         };
+        self.refresh_suggestion(index);
+        if let Some(group) = self.states[index].group(placement.id) {
+            return self.group_committed(index, window, group);
+        }
         let surface = window.toplevel().unwrap();
         let mode = placement.mode.get();
         if !mode.fullscreen && self.compact(index) {
@@ -1082,9 +1129,17 @@ impl WindowManager {
     }
 
     fn layout(&mut self, index: usize) {
-        let windows: Vec<_> = self.states[index].space.elements().cloned().collect();
+        let mut windows: Vec<_> = self.states[index].space.elements().cloned().collect();
         let ids = self.ordered_ids(index);
+        let area = self.work_area_at(index);
+        let compact = self.compact(index);
         let desk = &mut self.states[index];
+        if compact || desk.layout != Layout::Floating {
+            desk.groups.clear();
+            desk.pending_groups.clear();
+        } else {
+            desk.layout_groups(&mut windows, area);
+        }
         if desk.is_strip() {
             let max = ids.len().saturating_sub(2);
             if let Some(first) = desk.restore_column {
@@ -1102,7 +1157,6 @@ impl WindowManager {
         }
         let slots = self.slots(index, ids.len());
         let mut use_slots = slots.is_some();
-        let area = self.work_area_at(index);
         for window in &windows {
             let placement = window.user_data().get::<Placement>().unwrap();
             placement.slot_fit.set(slots.map(|slots| {
@@ -1117,16 +1171,40 @@ impl WindowManager {
             placement.use_slot.set(use_slots);
             self.layout_window(index, window, &ids, false);
         }
+        self.refresh_suggestion(index);
+    }
+
+    fn mode_changed(&mut self, index: usize, window: Window) {
+        self.changed = true;
+        let id = window.user_data().get::<Placement>().unwrap().id;
+        if self.states[index].group(id).is_some() {
+            self.layout(index);
+        } else {
+            let ids = self.ordered_ids(index);
+            self.layout_window(index, window, &ids, true);
+            self.refresh_suggestion(index);
+        }
     }
 
     fn layout_window(&mut self, index: usize, window: Window, ids: &[u32], force_configure: bool) {
         let placement = window.user_data().get::<Placement>().unwrap();
         let column = ids.binary_search(&placement.id.0);
-        let mode = self.allowed_mode(index, window.toplevel().unwrap(), placement.mode.get());
-        placement.mode.set(mode);
-        let tile = placement
-            .layout_slot()
-            .map(|slot| slot_rect(slot, self.work_area_at(index)))
+        let group = self.states[index].group(placement.id);
+        if group.is_none() {
+            placement.mode.set(self.allowed_mode(
+                index,
+                window.toplevel().unwrap(),
+                placement.mode.get(),
+            ));
+        }
+        let mode = placement.mode.get();
+        let tile = group
+            .map(|group| group.rect(placement.id, self.work_area_at(index).h))
+            .or_else(|| {
+                placement
+                    .layout_slot()
+                    .map(|slot| slot_rect(slot, self.work_area_at(index)))
+            })
             .or_else(|| {
                 self.tile(
                     index,
@@ -1205,7 +1283,7 @@ impl WindowManager {
         let height = height.max(0);
         let previous = self.keyboard_height;
         self.keyboard_height = height;
-        if previous.max(self.shelf_height) != height.max(self.shelf_height) {
+        if previous.max(self.shelf_reserve()) != height.max(self.shelf_reserve()) {
             self.layout_primary();
         }
     }
@@ -1245,6 +1323,16 @@ impl WindowManager {
 }
 
 impl State {
+    pub(crate) fn visible_work_area(&self) -> Size<i32, Logical> {
+        let mut work = self.wm.work_area();
+        if !self.desktop.shelf_hidden && self.desktop.keyboard_height == 0 {
+            work.h = work
+                .h
+                .min((self.wm.viewport.h - self.wm.shelf_height).max(1));
+        }
+        work
+    }
+
     pub(crate) fn apply_policy(&mut self, compact: Option<bool>, hub_width: i32) {
         let rules = || {
             self.supported_components()
@@ -1273,7 +1361,10 @@ impl State {
                 })
                 .collect();
         }
-        let primary_changed = self.wm.compact_override != compact || self.wm.hub_width != hub_width;
+        let primary_changed = self.wm.compact_override != compact
+            || self.wm.hub_width != hub_width
+            || self.wm.auto_hide_shelf != self.desktop.settings.auto_hide_shelf;
+        self.wm.auto_hide_shelf = self.desktop.settings.auto_hide_shelf;
         self.wm.hub_width = hub_width;
         self.wm.compact_override = compact;
         if !grid_changed && !primary_changed {
@@ -1348,29 +1439,34 @@ impl State {
         }
     }
 
+    fn saved_windows_on(&self, index: usize) -> impl Iterator<Item = (u32, SavedWindow)> + '_ {
+        self.wm.windows(index).filter_map(move |window| {
+            Some((
+                window.user_data().get::<Placement>().unwrap().id.0,
+                self.wm
+                    .saved_window(index, window, self.window_app(window.toplevel()?)?),
+            ))
+        })
+    }
+
+    fn pending_login_windows(&self) -> impl Iterator<Item = &SavedWindow> {
+        // A template launch that never maps must not be retried at login.
+        self.restore_windows.iter().filter(|window| {
+            self.wm
+                .restoring_desk
+                .is_none_or(|(id, _)| window.workspace != id)
+        })
+    }
+
     pub fn saved_windows(&self) -> Vec<SavedWindow> {
         (0..self.wm.desks.len())
             .flat_map(|index| {
                 let desk = &self.wm.states[index];
-                let mut windows: Vec<_> = self
-                    .wm
-                    .windows(index)
-                    .filter_map(|window| {
-                        Some((
-                            window.user_data().get::<Placement>().unwrap().id.0,
-                            self.wm.saved_window(
-                                index,
-                                window,
-                                self.window_app(window.toplevel()?)?,
-                            ),
-                        ))
-                    })
-                    .collect();
+                let mut windows: Vec<_> = self.saved_windows_on(index).collect();
                 if desk.is_strip() {
                     windows.extend(
                         desk.pending_ids.iter().copied().zip(
-                            self.restore_windows
-                                .iter()
+                            self.pending_login_windows()
                                 .filter(|saved| saved.workspace == self.wm.desks[index].0)
                                 .cloned(),
                         ),
@@ -1380,8 +1476,7 @@ impl State {
                 windows.into_iter().map(|(_, saved)| saved)
             })
             .chain(
-                self.restore_windows
-                    .iter()
+                self.pending_login_windows()
                     .filter(|window| {
                         self.wm.desk_index(window.workspace).is_some_and(|index| {
                             let desk = &self.wm.states[index];
@@ -1416,8 +1511,16 @@ impl State {
                     .map(|window| {
                         let placement = window.user_data().get::<Placement>().unwrap();
                         let id = placement.id;
+                        let partner = self.snap_partner(id);
                         let can_maximize = self.wm.can_maximize_at(index, window);
-                        with_states(window.toplevel().unwrap().wl_surface(), |states| {
+                        let minimized = self.wm.states[index]
+                            .space
+                            .element_location(window)
+                            .is_none();
+                        let surface = window.toplevel().unwrap();
+                        let geometry = (self.desktop.page == Page::Overview && !minimized)
+                            .then(|| (window.geometry().size, decoration_height(surface)));
+                        with_states(surface.wl_surface(), |states| {
                             let data = states
                                 .data_map
                                 .get::<XdgToplevelSurfaceData>()
@@ -1435,6 +1538,27 @@ impl State {
                                 .as_ref()
                                 .filter(|id| !id.is_empty() && id.len() <= 255)
                                 .cloned();
+                            let bounds = geometry.map(|(actual, top)| {
+                                if placement.mode.get().fullscreen {
+                                    return [0, 0, 10_000, 10_000];
+                                }
+                                let area = self.wm.work_area_at(index);
+                                let origin = placement.origin.get();
+                                let size = data
+                                    .current_server_state()
+                                    .size
+                                    .filter(|size| Some(*size) != data.current.size)
+                                    .unwrap_or(actual);
+                                let unit = |value: i32, span: i32| {
+                                    (i64::from(value) * 10_000 / i64::from(span.max(1))) as i32
+                                };
+                                [
+                                    unit(origin.x, area.w),
+                                    unit(origin.y - top, area.h),
+                                    unit(size.w, area.w),
+                                    unit(size.h + top, area.h),
+                                ]
+                            });
                             model::Window {
                                 id,
                                 identifier: String::new(),
@@ -1445,12 +1569,11 @@ impl State {
                                     .map(str::to_owned),
                                 app_id,
                                 maximized: placement.mode.get().maximized,
-                                minimized: self.wm.states[index]
-                                    .space
-                                    .element_location(window)
-                                    .is_none(),
+                                minimized,
                                 fullscreen: placement.mode.get().fullscreen,
                                 can_maximize,
+                                partner,
+                                bounds,
                             }
                         })
                     })
@@ -1490,6 +1613,144 @@ impl State {
     pub fn create_desk(&mut self, name: String) {
         if let Some(id) = self.wm.add_desk(name) {
             self.activate_workspace(id);
+        }
+    }
+
+    fn saved_desks_changed(&mut self) {
+        if let Some(writer) = &self.writer {
+            writer.submit_data(&self.desktop.settings, &self.library);
+        }
+        self.desktop.message = None;
+        self.wm.changed = true;
+    }
+
+    fn desk_error(&mut self, message: &str) {
+        self.desktop.message = Some(message.into());
+        self.wm.changed = true;
+    }
+
+    pub(crate) fn save_desk(&mut self) {
+        if self.library.desks.len() >= 6 {
+            return self.desk_error("Delete a saved desk first");
+        }
+        let index = self.wm.active;
+        let mut windows: Vec<_> = self.saved_windows_on(index).take(13).collect();
+        if windows.is_empty() {
+            return self.desk_error("No supported apps on this desk");
+        }
+        if windows.len() > 12 {
+            return self.desk_error("A saved desk can have up to 12 windows");
+        }
+        let layout = self.wm.states[index].layout;
+        if layout != Layout::Floating {
+            windows.sort_unstable_by_key(|(id, _)| *id);
+        }
+        self.library.desks.push(DeskTemplate {
+            name: self.wm.desks[index].1.clone(),
+            layout,
+            groups: self.wm.states[index]
+                .groups
+                .iter()
+                .filter_map(|g| g.saved(&windows))
+                .collect(),
+            windows: windows
+                .into_iter()
+                .map(|(_, mut window)| {
+                    window.size = window
+                        .size
+                        .filter(|size| size.iter().all(|n| (1..=16_384).contains(n)));
+                    window
+                })
+                .collect(),
+        });
+        self.saved_desks_changed();
+    }
+
+    pub(crate) fn delete_saved_desk(&mut self, index: usize) {
+        if index >= self.library.desks.len() {
+            return self.desk_error("Saved desk no longer available");
+        }
+        self.library.desks.remove(index);
+        self.saved_desks_changed();
+    }
+
+    pub(crate) fn restore_desk(&mut self, index: usize) {
+        let Some(template) = self.library.desks.get(index) else {
+            return self.desk_error("Saved desk no longer available");
+        };
+        if self.wm.desks.len() >= MAX_DESKS {
+            return self.desk_error("Close a desk before restoring another");
+        }
+        let Some(service) = self.service.as_ref().filter(|_| self.desktop.can_launch) else {
+            return self.desk_error("Desktop service unavailable");
+        };
+        let mut windows: Vec<_> = template
+            .windows
+            .iter()
+            .cloned()
+            .enumerate()
+            .filter(|(_, window)| self.catalog.iter().any(|app| app.id == window.app))
+            .collect();
+        if windows.is_empty() {
+            return self.desk_error("None of the saved apps are available");
+        }
+        windows.retain(|(_, window)| {
+            !self
+                .pending_login_windows()
+                .any(|login| login.app == window.app)
+                && service
+                    .try_send(Request::Launch {
+                        id: window.app.clone(),
+                        pen_only: self.desktop.settings.pen_only,
+                    })
+                    .is_ok()
+        });
+        if windows.is_empty() {
+            return self.desk_error("Could not launch the saved apps");
+        }
+        let partial = windows.len() != template.windows.len();
+        let Some(id) = self.wm.add_desk(template.name.clone()) else {
+            return self.desk_error("Could not create a desk");
+        };
+        let index = self.wm.desks.len() - 1;
+        let desk = &mut self.wm.states[index];
+        desk.layout = template.layout;
+        let start = self.wm.next_window;
+        self.wm.next_window += windows.len() as u32;
+        desk.pending_ids.extend(start..self.wm.next_window);
+        if template.layout == Layout::Floating {
+            // Floating windows are saved front to back, unlike tiled slots.
+            desk.pending_ids.reverse();
+        }
+        for &(members, ratio) in &template.groups {
+            let [Some(left), Some(right)] =
+                members.map(|slot| windows.iter().position(|(i, _)| *i == slot))
+            else {
+                continue;
+            };
+            desk.pending_groups.push(SnapGroup::split(
+                [left, right].map(|i| WindowId(desk.pending_ids[i])),
+                i32::from(ratio),
+                10_000,
+            ));
+        }
+        self.activate(index);
+        self.wm.restoring_desk = Some((id, Instant::now() + Duration::from_secs(5)));
+        self.restore_windows
+            .extend(windows.into_iter().map(|(_, mut window)| {
+                window.workspace = id;
+                window
+            }));
+        if partial {
+            self.desk_error("Some saved apps could not be opened");
+        }
+    }
+
+    fn cancel_desk_restore(&mut self) {
+        if let Some((id, _)) = self.wm.restoring_desk.take() {
+            self.restore_windows.retain(|window| window.workspace != id);
+            self.wm.states[self.wm.active].pending_ids.clear();
+            self.wm.states[self.wm.active].pending_groups.clear();
         }
     }
 
@@ -1560,6 +1821,9 @@ impl State {
         }
         let desk = self.wm.desks.remove(index);
         let mut removed = self.wm.states.remove(index);
+        self.wm
+            .suggestion
+            .take_if(|suggestion| suggestion.desk == id);
         self.wm.active = self.wm.desk_index(target).unwrap();
         if removing_active {
             self.wm.space_mut().map_output(&self.output, (0, 0));
@@ -1568,6 +1832,7 @@ impl State {
             desk,
             index,
             layout: removed.layout,
+            groups: removed.groups,
             first_column: removed.first_column,
             target,
             active: removing_active,
@@ -1610,11 +1875,11 @@ impl State {
         self.focus(window);
     }
 
-    fn restore_desk(&mut self, removed: RemovedDesk) {
+    fn undo_merge(&mut self, removed: RemovedDesk) {
         let Some(target) = self.wm.desk_index(removed.target) else {
             return;
         };
-        if self.wm.desks.len() >= 16
+        if self.wm.desks.len() >= MAX_DESKS
             || removed.index > self.wm.desks.len()
             || self.wm.desk_index(removed.desk.0).is_some()
             || self.extra.has_desk(removed.target)
@@ -1638,6 +1903,7 @@ impl State {
         }
         let mut desk = Desk::new(removed.layout);
         desk.first_column = removed.first_column;
+        desk.groups = removed.groups;
         for (saved, minimized) in removed.windows {
             let Some((_, window)) = self.wm.locate(saved.id).filter(|(i, _)| *i == target) else {
                 continue;
@@ -1687,9 +1953,22 @@ impl State {
                 }
             }
             Some(Undo::Reorder(id, index)) => self.reorder_desk(id, index),
-            Some(Undo::Merge(removed)) => self.restore_desk(removed),
-            Some(Undo::Layout(id, layout)) => self.set_layout(id, layout),
-            Some(Undo::Move(window, desk)) => self.move_window(window, desk),
+            Some(Undo::Merge(removed)) => self.undo_merge(removed),
+            Some(Undo::Layout(id, layout, groups)) => {
+                if let Some(index) = self.wm.desk_index(id) {
+                    self.wm.states[index].groups = groups;
+                    self.set_layout(id, layout);
+                }
+            }
+            Some(Undo::Move(window, desk, group)) => {
+                self.move_window(window, desk);
+                if let Some(group) = group
+                    && let Some(index) = self.wm.desk_index(desk)
+                {
+                    self.wm.states[index].restore_group(group);
+                    self.wm.layout(index);
+                }
+            }
             None => return,
         }
         self.wm.undo = None;
@@ -1849,14 +2128,22 @@ impl State {
     }
 
     pub fn snap_window(&mut self, id: WindowId, right: bool) {
-        if let Some((index, window)) = self.wm.locate(id)
+        if self.windows_visible()
+            && let Some((index, window)) = self.wm.locate(id)
             && self.is_local_desk(index)
-            && self.wm.can_snap(&window, right)
+            && (self.wm.snapped(&window) == Some(right) || self.wm.can_snap(&window, right))
         {
             self.change_mode(index, window, |mode| {
                 mode.snapped = (mode.maximized || mode.snapped != Some(right)).then_some(right);
                 mode.maximized = false;
             });
+            self.wm.suggestion = self.wm.suggest(index, id);
+            if self.wm.suggestion.is_some() {
+                self.show_page(Page::Overview);
+                if self.desktop.page != Page::Overview {
+                    self.cancel_snap_suggestion();
+                }
+            }
         }
     }
 
@@ -1898,9 +2185,7 @@ impl State {
                 .into(),
         );
         placement.mode.set(Mode::default());
-        let ids = self.wm.ordered_ids(index);
-        self.wm.layout_window(index, window.clone(), &ids, true);
-        self.wm.changed = true;
+        self.wm.mode_changed(index, window.clone());
         self.redraw = true;
         true
     }
@@ -1938,9 +2223,11 @@ impl State {
         let placement = window.user_data().get::<Placement>().unwrap();
         let mut mode = placement.mode.get();
         change(&mut mode);
-        mode = self
-            .wm
-            .allowed_mode(index, window.toplevel().unwrap(), mode);
+        if mode != placement.mode.get() {
+            mode = self
+                .wm
+                .allowed_mode(index, window.toplevel().unwrap(), mode);
+        }
         if placement.mode.replace(mode) == mode {
             window.toplevel().unwrap().send_configure();
             return;
@@ -1950,10 +2237,8 @@ impl State {
         {
             self.cancel_touches();
         }
-        self.wm.changed = true;
+        self.wm.mode_changed(index, window);
         self.redraw = true;
-        let ids = self.wm.ordered_ids(index);
-        self.wm.layout_window(index, window, &ids, true);
     }
 
     pub fn close_window(&mut self, id: WindowId) {
@@ -1972,7 +2257,11 @@ impl State {
         if target == source {
             return;
         }
-        self.wm.undo = Some(Undo::Move(id, self.wm.desks[source].0));
+        self.wm.undo = Some(Undo::Move(
+            id,
+            self.wm.desks[source].0,
+            self.wm.states[source].group(id),
+        ));
         if let Some(pos) = self.wm.states[source]
             .minimized
             .iter()
@@ -2018,7 +2307,11 @@ impl State {
             return;
         }
         self.cancel_touches();
-        self.wm.undo = Some(Undo::Layout(workspace, self.wm.states[index].layout));
+        self.wm.undo = Some(Undo::Layout(
+            workspace,
+            self.wm.states[index].layout,
+            self.wm.states[index].groups.clone(),
+        ));
         self.wm.states[index].restore_column = None;
         self.wm.states[index].layout = layout;
         self.wm.layout(index);
@@ -2050,6 +2343,8 @@ impl State {
     }
 
     fn leave_primary(&mut self) {
+        // Launch requests have no window token. Never match by app across a desk switch.
+        self.cancel_desk_restore();
         if !self.desktop.rdp_session
             && self
                 .remote
@@ -2121,7 +2416,7 @@ impl State {
         self.wm.configure(surface);
     }
 
-    fn take_strip_id(&mut self, pos: usize) -> Option<u32> {
+    fn take_restore_id(&mut self, pos: usize, template: bool) -> Option<u32> {
         let workspace = self.restore_windows[pos].workspace;
         let index = self.wm.desk_index(workspace)?;
         let desk = &mut self.wm.states[index];
@@ -2137,7 +2432,10 @@ impl State {
         }
         let rank = self.restore_windows[..pos].iter().filter(on_desk).count();
         let id = desk.pending_ids.remove(rank);
-        desk.is_strip().then_some(id)
+        if template && desk.pending_ids.is_empty() {
+            self.wm.restoring_desk = None;
+        }
+        (template || desk.is_strip()).then_some(id)
     }
 
     pub fn map(&mut self, surface: ToplevelSurface) {
@@ -2146,12 +2444,20 @@ impl State {
             (initial.mode.take(), initial.saved.take())
         });
         let app = self.window_app(&surface);
+        if self.wm.restoring_desk.is_some_and(|(_, deadline)| {
+            Instant::now() >= deadline || !self.desktop.can_launch || self.service.is_none()
+        }) {
+            self.cancel_desk_restore();
+        }
+        let restoring = self.wm.restoring_desk.map(|(id, _)| id);
         let pos = app.as_ref().and_then(|app| {
-            self.restore_windows
-                .iter()
-                .position(|saved| &saved.app == app)
+            self.restore_windows.iter().position(|saved| {
+                &saved.app == app && (named.is_none() || Some(saved.workspace) != restoring)
+            })
         });
-        let restored_id = pos.and_then(|pos| self.take_strip_id(pos));
+        let template =
+            pos.is_some_and(|pos| Some(self.restore_windows[pos].workspace) == restoring);
+        let restored_id = pos.and_then(|pos| self.take_restore_id(pos, template));
         let saved = pos.map(|pos| self.restore_windows.remove(pos));
         let restored_id = restored_id.filter(|_| named.is_none());
         let saved = named.or(saved);
@@ -2206,11 +2512,34 @@ impl State {
                 desk.minimized.push(window);
             } else {
                 let top = desk.space.elements().next_back().cloned();
+                let above = restored_id
+                    .filter(|_| template && desk.layout == Layout::Floating)
+                    .map(|id| {
+                        desk.space
+                            .elements()
+                            .filter(|w| w.user_data().get::<Placement>().unwrap().id.0 > id)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    });
                 desk.space.map_element(window, origin, false);
-                if let Some(top) = top {
-                    desk.space.raise_element(&top, false);
+                if let Some(above) = above {
+                    for other in above {
+                        desk.space.raise_element(&other, false);
+                    }
+                } else if let Some(top) = &top {
+                    desk.space.raise_element(top, false);
                 }
                 self.wm.layout(index);
+                if template
+                    && self.windows_visible()
+                    && self.focused_window_id().is_none_or(|id| {
+                        top.as_ref()
+                            .is_some_and(|w| w.user_data().get::<Placement>().unwrap().id == id)
+                    })
+                {
+                    let top = self.wm.space().elements().next_back().cloned();
+                    self.focus(top);
+                }
             }
             self.wm.changed = true;
             self.redraw = true;
@@ -2259,6 +2588,11 @@ impl State {
     }
 
     pub fn focus(&mut self, window: Option<Window>) {
+        if let (Some(target), Some(window)) = (self.input.switch_target, &window)
+            && window.user_data().get::<Placement>().unwrap().id != target
+        {
+            return;
+        }
         let index = match &window {
             Some(window) => {
                 let Some(index) = self
@@ -2298,7 +2632,8 @@ impl State {
         }
         if let Some(window) = &window {
             self.wm.states[index].restore_column = None;
-            self.wm.states[index].space.raise_element(window, true);
+            self.wm.states[index].raise(window);
+            self.remember_window(window.user_data().get::<Placement>().unwrap().id);
             if self.wm.states[index].is_strip() {
                 self.wm.layout(index);
             }

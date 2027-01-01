@@ -1,13 +1,16 @@
+mod history;
+
 use crate::{Role, State};
 use smithay::{
     delegate_ext_data_control,
     reexports::{
+        calloop::{EventLoop, LoopHandle, RegistrationToken},
         rustix::{
             event::{PollFd, PollFlags, poll},
             fs::{OFlags, fcntl_getfl, fcntl_setfl},
             io::{read, write},
             net::{SendFlags, send},
-            pipe::pipe,
+            pipe::{PipeFlags, pipe_with},
         },
         wayland_server::{Client, DisplayHandle, backend::DisconnectReason},
     },
@@ -27,6 +30,7 @@ use std::{
 };
 use winnerboard_core::{MAX_CLIPBOARD_BYTES, Page, RemoteClipboard};
 
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(3);
 const TEXT: [&str; 5] = [
     "text/plain;charset=utf-8",
     "text/plain;charset=UTF-8",
@@ -61,28 +65,64 @@ impl DataControlHandler for State {
 
 delegate_ext_data_control!(State);
 
-#[derive(Default)]
+enum Origin {
+    Remote,
+    Notification,
+    History(u32),
+}
+
 pub struct Clipboard {
+    events: LoopHandle<'static, State>,
     socket: Option<UnixDatagram>,
     sending: Option<Arc<UnixDatagram>>,
     receiving: Option<Instant>,
-    selection: Option<Arc<str>>,
-    notification: Option<Arc<str>>,
+    selection: Option<(Origin, Arc<str>)>,
+    transfers: Arc<()>,
+    history: Vec<(u32, String)>,
+    last_id: u32,
+    reader: Option<RegistrationToken>,
+    timer: Option<RegistrationToken>,
 }
 
 impl Clipboard {
+    pub fn new(events: &mut EventLoop<'static, State>) -> Self {
+        Self {
+            events: events.handle(),
+            socket: None,
+            sending: None,
+            receiving: None,
+            selection: None,
+            transfers: Arc::new(()),
+            history: Vec::new(),
+            last_id: 0,
+            reader: None,
+            timer: None,
+        }
+    }
+
     pub fn attach(&mut self, socket: UnixDatagram) {
         self.socket = Some(socket);
     }
 
     pub fn selection_changed(&mut self) {
+        self.cancel_history_read();
         self.sending = None;
         self.selection = None;
-        self.notification = None;
         // Drain an outstanding reply without overwriting a newer local copy.
         if let Some(deadline) = &mut self.receiving {
             *deadline = Instant::now();
         }
+    }
+
+    fn spawn_transfer(&self, task: impl FnOnce() + Send + 'static) {
+        if Arc::strong_count(&self.transfers) > 8 {
+            return;
+        }
+        let slot = self.transfers.clone();
+        let _ = thread::Builder::new().spawn(move || {
+            let _slot = slot;
+            task();
+        });
     }
 }
 
@@ -91,7 +131,7 @@ fn valid(text: &str) -> bool {
 }
 
 fn transfer(fd: &OwnedFd, flags: PollFlags, mut step: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + TRANSFER_TIMEOUT;
     while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
         if poll(
             &mut [PollFd::new(fd, flags)],
@@ -145,20 +185,19 @@ impl State {
         };
         let text = notice.text();
         if valid(text) {
-            let text = Arc::from(text);
-            self.clipboard.selection_changed();
-            self.set_clipboard_selection(&text);
-            self.clipboard.notification = Some(text);
+            self.set_clipboard_selection(Origin::Notification, text.into());
         }
     }
 
-    fn set_clipboard_selection(&self, text: &Arc<str>) {
+    fn set_clipboard_selection(&mut self, origin: Origin, text: Arc<str>) {
+        self.clipboard.selection_changed();
         set_data_device_selection(
             &self.handle,
             &self.seat,
             TEXT.map(String::from).into(),
-            Arc::downgrade(text),
+            Arc::downgrade(&text),
         );
+        self.clipboard.selection = Some((origin, text));
     }
 
     pub fn close_clipboard(&mut self) {
@@ -177,7 +216,7 @@ impl State {
         if std::mem::take(&mut self.desktop.clipboard_available) {
             self.wm.changed = true;
         }
-        if self.clipboard.notification.is_none() {
+        if matches!(self.clipboard.selection, Some((Origin::Remote, _))) {
             self.clear_clipboard_selection();
         }
     }
@@ -206,10 +245,7 @@ impl State {
                     && self.clipboard_active()
                     && valid(&text) =>
             {
-                self.clipboard.selection_changed();
-                let text = text.into();
-                self.set_clipboard_selection(&text);
-                self.clipboard.selection = Some(text);
+                self.set_clipboard_selection(Origin::Remote, text.into());
             }
             _ => {}
         }
@@ -244,14 +280,16 @@ impl State {
             return;
         };
         for mime in TEXT {
-            let Ok((reader, writer)) = pipe() else { return };
+            let Ok((reader, writer)) = pipe_with(PipeFlags::CLOEXEC) else {
+                return;
+            };
             if request_data_device_client_selection(&self.seat, mime.into(), writer).is_err() {
                 continue;
             }
             let socket = Arc::new(socket);
             let pending = Arc::downgrade(&socket);
             self.clipboard.sending = Some(socket);
-            let _ = thread::Builder::new().spawn(move || {
+            self.clipboard.spawn_transfer(move || {
                 let mut buf = [0; MAX_CLIPBOARD_BYTES + 1];
                 let mut used = 0;
                 transfer(&reader, PollFlags::IN, || {
@@ -284,16 +322,16 @@ impl State {
         {
             return;
         }
-        if !self.capture.active()
-            && !self
-                .clipboard
-                .notification
-                .as_ref()
-                .is_some_and(|text| Weak::ptr_eq(&selection, &Arc::downgrade(text)))
+        let Some((origin, current)) = &self.clipboard.selection else {
+            return;
+        };
+        if !Weak::ptr_eq(&selection, &Arc::downgrade(current))
+            || matches!(origin, Origin::Remote) && !self.capture.active()
+            || matches!(origin, Origin::History(_)) && !self.history_active()
         {
             return;
         }
-        let _ = thread::Builder::new().spawn(move || {
+        self.clipboard.spawn_transfer(move || {
             let Ok(flags) = fcntl_getfl(&fd) else { return };
             if fcntl_setfl(&fd, flags | OFlags::NONBLOCK).is_err() {
                 return;

@@ -307,7 +307,7 @@ impl Shell {
                                         state.shell_in_flight = None;
                                     }
                                 }
-                                HostAction::Annotation { id } => state.annotation_ready(id),
+                                HostAction::Frame { id } => state.frame_ready(id),
                                 HostAction::Request(action) => state.command(action),
                             }
                         }
@@ -347,6 +347,13 @@ impl Shell {
         self.pending = false;
         let session = state.session();
         let desktop = state.shell_desktop(&session);
+        if desktop.page == Page::Overview
+            && desktop.switcher.is_none()
+            && desktop.snap_suggestion.is_none()
+            && state.panel_clip.take().is_some()
+        {
+            state.redraw = true;
+        }
         let mut snapshot = delta::snapshot(
             self.previous.as_ref(),
             state.reload_shell,
@@ -378,6 +385,9 @@ impl Shell {
         };
         match self.channel.send(packet) {
             Ok(_) => {
+                if !snapshot.desktop.clipboard_history.is_empty() {
+                    state.private_frame = Some(smithay::utils::SERIAL_COUNTER.next_serial().into());
+                }
                 state.shell_in_flight = Some(snapshot.sequence);
                 self.previous = Some(snapshot);
                 state.reload_shell = false;

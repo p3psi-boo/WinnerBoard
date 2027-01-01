@@ -181,10 +181,13 @@ fn main() -> io::Result<()> {
                     }
                 }
             }
-            request @ (Request::SearchDocuments(_) | Request::OpenDocument(_)) => {
+            request @ (Request::SearchDocuments(_)
+            | Request::OpenDocument(_)
+            | Request::PinDocument { .. }) => {
                 if let Some(queue) = &documents {
                     let job = match request {
                         Request::SearchDocuments(query) => documents::Job::Search(query),
+                        Request::PinDocument { id, pinned } => documents::Job::Pin { id, pinned },
                         Request::OpenDocument(id) if applications.is_some() => {
                             documents::Job::Open(id)
                         }
@@ -212,14 +215,21 @@ fn main() -> io::Result<()> {
             }
             request @ (Request::RefreshSystem
             | Request::SetWifi(_)
+            | Request::ConnectNetwork(_)
+            | Request::SelectOutput(_)
             | Request::SetBluetooth(_)
             | Request::SetPowerSaver(_)
             | Request::Suspend) => {
-                if (ALLOW_SYSTEM.load(Ordering::Acquire)
-                    || matches!(request, Request::RefreshSystem))
-                    && system.try_send(request).is_err()
+                if ALLOW_SYSTEM.load(Ordering::Acquire) || matches!(request, Request::RefreshSystem)
                 {
-                    send(Event::Error("System unavailable".into()))?;
+                    if system.try_send(request).is_err() {
+                        send(Event::Error("System unavailable".into()))?;
+                    }
+                } else if matches!(
+                    request,
+                    Request::ConnectNetwork(_) | Request::SelectOutput(_)
+                ) {
+                    send(Event::Error("System control not permitted".into()))?;
                 }
             }
             request @ (Request::SetVolume(_)

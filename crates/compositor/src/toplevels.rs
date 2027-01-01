@@ -37,6 +37,13 @@ impl Toplevels {
         })
     }
 
+    pub(crate) fn title(&self, id: WindowId) -> Option<String> {
+        self.handles
+            .iter()
+            .find(|((_, window), _)| *window == id.0)
+            .map(|(_, handle)| handle.title())
+    }
+
     pub fn sync(&mut self, session: &mut Session) {
         let mut previous = std::mem::take(&mut self.handles);
         for window in session

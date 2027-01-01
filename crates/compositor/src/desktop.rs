@@ -1,3 +1,5 @@
+mod launcher;
+
 use std::{
     collections::{BTreeSet, VecDeque},
     env, io,
@@ -18,8 +20,8 @@ use smithay::{
     utils::{Physical, Rectangle, SERIAL_COUNTER, Size},
 };
 use winnerboard_core::{
-    Action, App, AppPage, DeviceMode, MAX_APP_ICONS, MAX_SNAPSHOT_SIZE, Page, ServiceAccess,
-    Session,
+    Action, App, AppPage, CaptureTarget, DeviceMode, MAX_APP_ICONS, MAX_SNAPSHOT_SIZE, Page,
+    ServiceAccess, Session, WindowId,
     components::{
         Accent, Component, ComponentInput, Theme, WidgetEffect, WidgetLocation, WidgetPress,
     },
@@ -120,15 +122,21 @@ pub(crate) struct Appearance {
 }
 
 pub(crate) struct Annotation {
-    select: bool,
+    pub target: CaptureTarget,
+    save: bool,
     workspace: winnerboard_core::WorkspaceId,
-    deadline: Instant,
+    pub deadline: Instant,
     id: u32,
     ready: bool,
 }
 
 impl State {
-    pub(crate) fn annotation_ready(&mut self, id: u32) {
+    pub(crate) fn frame_ready(&mut self, id: u32) {
+        if self.private_frame == Some(id) {
+            self.private_frame = None;
+            self.redraw = true;
+            return;
+        }
         if !self.lock.active()
             && !self.recovery_requested
             && self.consent.is_none()
@@ -137,21 +145,54 @@ impl State {
             && !request.ready
         {
             request.ready = true;
+            self.private_frame = None;
             self.redraw = true;
         }
     }
 
-    pub fn wants_annotation(&self) -> bool {
+    pub(crate) fn capture_window(&self) -> Option<WindowId> {
+        if self.home || !self.desktop.previews {
+            return None;
+        }
+        Some(
+            self.wm
+                .space()
+                .elements()
+                .next_back()?
+                .user_data()
+                .get::<crate::wm::Placement>()?
+                .id,
+        )
+    }
+
+    fn capture_ready(&self) -> bool {
         self.annotation.as_ref().is_some_and(|request| {
             self.desktop.can_annotate
                 && !self.lock.active()
                 && !self.lock_requested
                 && !self.locker_running
+                && self.consent.is_none()
+                && self.private_frame.is_none()
                 && matches!(self.desktop.page, Page::Desktop | Page::Home)
                 && self.wm.active_id() == request.workspace
                 && Instant::now() < request.deadline
                 && request.ready
         })
+    }
+
+    pub fn wants_annotation(&self) -> bool {
+        self.capture_ready()
+            && self
+                .annotation
+                .as_ref()
+                .is_some_and(|request| !matches!(request.target, CaptureTarget::Window(_)))
+    }
+
+    pub(crate) fn pending_window_capture(&self) -> Option<WindowId> {
+        match self.annotation.as_ref()?.target {
+            CaptureTarget::Window(id) if self.capture_ready() => Some(id),
+            _ => None,
+        }
     }
 
     pub fn deliver_annotation(&mut self, frame: Option<(Size<i32, Physical>, Vec<u8>)>) {
@@ -170,13 +211,17 @@ impl State {
                 .env("WAYLAND_DISPLAY", &self.socket_name)
                 .env_remove("WAYLAND_SOCKET")
                 .stdin(Stdio::piped());
-            if request.select {
+            if matches!(request.target, CaptureTarget::Area) {
                 command.arg("--select");
+            }
+            if request.save {
+                command.arg("--save").stdout(Stdio::piped());
             }
             if self.desktop.settings.pen_only {
                 command.arg("--pen-only");
             }
             let mut child = command.spawn()?;
+            let feedback = self.screenshot_result.clone();
             thread::spawn(move || {
                 if let Some(mut stdin) = child.stdin.take()
                     && let Err(error) = stdin.write_all(&pixels)
@@ -184,14 +229,23 @@ impl State {
                     eprintln!("Sending Ink capture: {error}");
                 }
                 drop(pixels);
-                let _ = child.wait();
+                match child.wait_with_output() {
+                    Ok(output) if output.status.success() => {
+                        // An area selection cancelled with Escape writes no receipt.
+                        if request.save && output.stdout.starts_with(b"Saved ") {
+                            let _ = feedback.send(true);
+                        }
+                    }
+                    _ => {
+                        let _ = feedback.send(false);
+                    }
+                }
             });
             Ok(())
         };
         if let Err(error) = start() {
             eprintln!("Starting annotation: {error}");
-            self.desktop.message = Some("Could not capture display".into());
-            self.wm.changed = true;
+            self.screenshot_feedback(false);
         }
     }
 
@@ -297,6 +351,31 @@ impl State {
 
     pub fn shell_desktop(&self, session: &Session) -> winnerboard_core::Desktop {
         let mut desktop = self.desktop.clone();
+        if desktop.page == Page::Capture && desktop.can_annotate {
+            desktop.capture_window = self.capture_window();
+        }
+        desktop.clipboard_history = self.clipboard_history();
+        if desktop.can_launch && desktop.page == Page::Launcher {
+            desktop.folders = self.library.folders.clone();
+        }
+        if desktop.can_launch && desktop.page == Page::Desks {
+            desktop.saved_desks = self
+                .library
+                .desks
+                .iter()
+                .map(|desk| (desk.name.clone(), desk.windows.len()))
+                .collect();
+        }
+        if desktop.page == Page::Overview {
+            desktop.switcher = self.window_switcher();
+            if desktop.switcher.is_none() {
+                desktop.snap_suggestion = self.snap_suggestion();
+            }
+        }
+        if desktop.page != Page::Controls {
+            desktop.system.networks.clear();
+            desktop.system.outputs.clear();
+        }
         if desktop.app_page.is_some() {
             for id in session
                 .workspaces
@@ -309,7 +388,6 @@ impl State {
                 }
                 if !desktop.apps.iter().any(|app| app.id == id)
                     && let Some(app) = self.catalog.iter().find(|app| app.id == id)
-                    && app.icon.is_some()
                 {
                     desktop.apps.push(shell_app(app));
                 }
@@ -318,11 +396,15 @@ impl State {
         if self.home || self.wm.front_fullscreen() {
             desktop.hub_width = 0;
         }
-        desktop.annotation_request = self
+        desktop.frame_request = self
             .annotation
             .as_ref()
             .filter(|request| !request.ready && Instant::now() < request.deadline)
-            .map(|request| request.id);
+            .map(|request| request.id)
+            .or_else(|| {
+                self.private_frame
+                    .filter(|_| desktop.clipboard_history.is_empty())
+            });
         let width = self.usable_area().size.w;
         desktop.components = self.components(width).cloned().collect();
         let settings = &mut desktop.settings;
@@ -357,6 +439,7 @@ impl State {
             Ok(data) => {
                 self.desktop.settings.note = data.note;
                 self.desktop.settings.tasks = data.tasks;
+                self.library = data.library;
             }
             Err(error) => {
                 eprintln!("Reading notes and tasks: {error}");
@@ -554,45 +637,6 @@ impl State {
         }
     }
 
-    fn browse_apps(&mut self, query: String, index: usize) {
-        let lower = query.to_lowercase();
-        let terms: Vec<_> = lower.split_whitespace().collect();
-        let matches: Vec<_> = self
-            .catalog
-            .iter()
-            .filter(|app| terms.iter().all(|term| app.keywords.contains(term)))
-            .collect();
-        let pages = matches.len().div_ceil(APPS_PER_PAGE).max(1);
-        let index = index.min(pages - 1);
-        let mut shown: Vec<_> = matches
-            .into_iter()
-            .skip(index * APPS_PER_PAGE)
-            .take(APPS_PER_PAGE)
-            .collect();
-        self.desktop.app_page = Some(AppPage {
-            query,
-            index,
-            pages,
-            count: shown.len(),
-        });
-        let settings = &self.desktop.settings;
-        for id in std::iter::once("winnerboard-ink").chain(
-            settings
-                .pinned
-                .iter()
-                .chain(&settings.recent)
-                .map(String::as_str),
-        ) {
-            if !shown.iter().any(|app| app.id == id)
-                && let Some(app) = self.catalog.iter().find(|app| app.id == id)
-            {
-                shown.push(app);
-            }
-        }
-        self.desktop.apps = shown.into_iter().map(shell_app).collect();
-        self.wm.changed = true;
-    }
-
     fn service_event(&mut self, event: Event, start: ServiceStart, catalog: &mut Vec<App>) {
         match event {
             Event::AppBatch(apps) => {
@@ -609,6 +653,7 @@ impl State {
                 if self.desktop.can_launch {
                     catalog.extend(apps);
                     self.catalog = std::mem::take(catalog);
+                    self.restore_app_order();
                 }
                 let apps = &self.catalog;
                 if matches!(start, ServiceStart::Reconnect)
@@ -692,7 +737,8 @@ impl State {
             }
             Event::Documents { query, items } => {
                 if !self.desktop.can_search_files
-                    || !(self.hub_visible() || self.desktop.page == Page::Launcher)
+                    || !(self.hub_visible()
+                        || matches!(self.desktop.page, Page::Launcher | Page::Files))
                     || query != self.desktop.query
                 {
                     return;
@@ -708,7 +754,17 @@ impl State {
                 }
                 self.desktop.contacts = items;
             }
-            Event::System(status) => self.desktop.system = status,
+            Event::System(mut status) => {
+                if !self.desktop.can_control_system {
+                    status.networks.clear();
+                    status.outputs.clear();
+                } else if !self.desktop.system.outputs.is_empty()
+                    && self.desktop.system.outputs != status.outputs
+                {
+                    self.control(Request::RefreshControls);
+                }
+                self.desktop.system = status;
+            }
             Event::Hub(mut data) => {
                 if !self.desktop.hub_available {
                     return;
@@ -750,6 +806,15 @@ impl State {
             Event::Launched(id) => {
                 if !self.desktop.can_launch {
                     return;
+                }
+                let count = self.launch_counts.entry(id.clone()).or_default();
+                *count = count.saturating_add(1);
+                if *count > 1 {
+                    let frequent = &mut self.desktop.frequent;
+                    frequent.retain(|other| other != &id);
+                    frequent.insert(0, id.clone());
+                    frequent.sort_by_key(|id| std::cmp::Reverse(self.launch_counts[id]));
+                    frequent.truncate(6);
                 }
                 let recent = &mut self.desktop.settings.recent;
                 recent.retain(|other| *other != id);
@@ -832,11 +897,26 @@ impl State {
     }
 
     fn control(&mut self, request: Request) {
-        if matches!(self.desktop.page, Page::Controls | Page::Settings)
-            && self.desktop.can_control_system
+        if !matches!(self.desktop.page, Page::Controls | Page::Settings)
+            || !self.desktop.can_control_system
         {
-            self.request(request);
+            return;
         }
+        let available = match &request {
+            Request::ConnectNetwork(name) => {
+                self.desktop.system.networks.iter().any(|(n, _)| n == name)
+            }
+            Request::SelectOutput(name) => {
+                self.desktop.system.outputs.iter().any(|(n, _)| n == name)
+            }
+            _ => true,
+        };
+        if !available {
+            self.desktop.message = Some("Selection no longer available".into());
+            self.wm.changed = true;
+            return;
+        }
+        self.request(request);
     }
 
     fn revoke_access(&mut self, access: ServiceAccess) {
@@ -848,6 +928,8 @@ impl State {
                 self.desktop.can_launch = false;
                 self.desktop.can_annotate = false;
                 self.catalog.clear();
+                self.launch_counts.clear();
+                self.desktop.frequent.clear();
                 self.desktop.apps.clear();
                 self.desktop.app_page = None;
                 self.restore_windows.clear();
@@ -864,6 +946,8 @@ impl State {
             }
             ServiceAccess::System => {
                 self.desktop.can_control_system = false;
+                self.desktop.system.networks.clear();
+                self.desktop.system.outputs.clear();
                 self.suspend_pending = false;
             }
             ServiceAccess::Network => {
@@ -933,6 +1017,8 @@ impl State {
         self.wm.reset_slide();
         if self.desktop.page == Page::Overview {
             self.capture.stop_previews();
+            self.cancel_window_switcher();
+            self.cancel_snap_suggestion();
         }
         if self.desktop.page == Page::Launcher && self.desktop.app_page.is_some() {
             self.browse_apps(String::new(), 0);
@@ -948,7 +1034,9 @@ impl State {
         if page == Page::Hub && self.desktop.hub_available {
             self.request(Request::RefreshHub);
         }
-        if (self.hub_visible() || page == Page::Launcher) && self.desktop.can_search_files {
+        if (self.hub_visible() || matches!(page, Page::Launcher | Page::Files))
+            && self.desktop.can_search_files
+        {
             self.command(Action::Search(String::new()));
         } else {
             self.desktop.documents.clear();
@@ -1065,17 +1153,33 @@ impl State {
                 }
             }
             Action::SendClipboard => self.send_clipboard(),
+            Action::ClipboardHistory(true)
+                if self.desktop.page == Page::Clipboard
+                    && !self.desktop.sharing
+                    && !self.desktop.remote_control =>
+            {
+                self.set_clipboard_history(true);
+            }
             Action::ReceiveClipboard => self.receive_clipboard(),
             Action::PressWidget(press) if self.widget_effect(&press).is_some() => {
                 self.request(Request::PressWidget(press))
             }
-            Action::Annotate { select }
-                if self.desktop.page == Page::Pen && self.desktop.can_annotate =>
+            Action::Screenshot { target, annotate }
+                if matches!(self.desktop.page, Page::Capture | Page::Pen)
+                    && self.desktop.can_annotate =>
             {
+                if let CaptureTarget::Window(id) = target
+                    && self.capture_window() != Some(id)
+                {
+                    self.desktop.message = Some("The active window changed".into());
+                    self.wm.changed = true;
+                    return;
+                }
                 self.dismiss_page();
                 self.annotation = Some(Annotation {
                     id: SERIAL_COUNTER.next_serial().into(),
-                    select,
+                    target,
+                    save: !annotate,
                     ready: false,
                     workspace: self.wm.active_id(),
                     deadline: Instant::now() + Duration::from_secs(2),
@@ -1097,9 +1201,52 @@ impl State {
             return;
         }
         match action {
-            Action::Annotate { .. }
+            Action::ClipboardHistory(true)
+                if self.desktop.page == Page::Clipboard
+                    && !self.desktop.sharing
+                    && !self.desktop.remote_control
+                    && !self.desktop.clipboard_history_enabled =>
+            {
+                self.request_consent(action);
+            }
+            Action::ClipboardHistory(false)
+                if matches!(self.desktop.page, Page::Clipboard | Page::Settings) =>
+            {
+                self.set_clipboard_history(false);
+            }
+            Action::SelectClip(id)
+                if self.desktop.page == Page::Clipboard
+                    && !self.desktop.sharing
+                    && !self.desktop.remote_control =>
+            {
+                if self.select_clip(id) {
+                    self.dismiss_page();
+                }
+            }
+            Action::RemoveClip(id) if self.desktop.page == Page::Clipboard => self.remove_clip(id),
+            Action::ClearClipHistory if self.desktop.page == Page::Clipboard => {
+                self.clear_clip_history()
+            }
+            Action::Annotate { select }
                 if self.desktop.page == Page::Pen && self.desktop.can_annotate =>
             {
+                self.request_consent(Action::Screenshot {
+                    target: if select {
+                        CaptureTarget::Area
+                    } else {
+                        CaptureTarget::Screen
+                    },
+                    annotate: true,
+                })
+            }
+            Action::Screenshot { target, .. }
+                if self.desktop.page == Page::Capture && self.desktop.can_annotate =>
+            {
+                if let CaptureTarget::Window(id) = target
+                    && self.capture_window() != Some(id)
+                {
+                    return;
+                }
                 self.request_consent(action)
             }
             Action::AcceptAgent(_) if self.desktop.page == Page::Settings => {
@@ -1160,6 +1307,8 @@ impl State {
             Action::SetWifi(value) if self.desktop.system.wifi.is_some() => {
                 self.control(Request::SetWifi(value))
             }
+            Action::ConnectNetwork(name) => self.control(Request::ConnectNetwork(name)),
+            Action::SelectOutput(name) => self.control(Request::SelectOutput(name)),
             Action::SetBluetooth(value) if self.desktop.system.bluetooth.is_some() => {
                 self.control(Request::SetBluetooth(value))
             }
@@ -1185,7 +1334,10 @@ impl State {
                 let size = self.usable_area().size;
                 if !self.home
                     && page == self.desktop.page
-                    && page.is_panel()
+                    && (page.is_panel()
+                        || (page == Page::Overview
+                            && (self.window_switcher().is_some()
+                                || self.snap_suggestion().is_some())))
                     && (1..=size.w).contains(&w)
                     && (1..=size.h).contains(&h)
                     && (0..=size.w - w).contains(&x)
@@ -1239,6 +1391,19 @@ impl State {
                 self.request_consent(action)
             }
             Action::CreateDesk(name) => self.create_desk(name),
+            Action::SaveDesk if self.desktop.page == Page::Desks && self.desktop.can_launch => {
+                self.save_desk()
+            }
+            Action::RestoreDesk(index)
+                if self.desktop.page == Page::Desks && self.desktop.can_launch =>
+            {
+                self.restore_desk(index)
+            }
+            Action::DeleteSavedDesk(index)
+                if self.desktop.page == Page::Desks && self.desktop.can_launch =>
+            {
+                self.delete_saved_desk(index)
+            }
             Action::RenameDesk { id, name } => self.rename_desk(id, name),
             Action::ReorderDesk { id, index } => self.reorder_desk(id, index),
             Action::RemoveDesk(id) => self.remove_desk(id),
@@ -1250,12 +1415,20 @@ impl State {
             | Action::AssignDisplay { .. } => self.display_action(action),
             Action::ActivateWorkspace(id) => self.activate_workspace(id),
             Action::FocusWindow(id) => self.focus_window(id),
+            Action::PairWindow(id) if self.window_switcher().is_none() => self.pair_window(id),
+            Action::UngroupWindow(id)
+                if self.desktop.page == Page::Overview
+                    && self.window_switcher().is_none()
+                    && self.snap_suggestion().is_none() =>
+            {
+                self.ungroup_window(id)
+            }
             Action::CloseWindow(id) => self.close_window(id),
             Action::MoveWindow { window, workspace } => self.move_window(window, workspace),
             Action::SetLayout { workspace, layout } => self.set_layout(workspace, layout),
             Action::MotionTargets { page, rects } => self.motion_targets(page, rects),
             Action::Launch(ref id) | Action::LaunchFrom { app: ref id, .. }
-                if self.desktop.can_launch && self.desktop.apps.iter().any(|app| &app.id == id) =>
+                if self.desktop.can_launch && self.catalog.iter().any(|app| &app.id == id) =>
             {
                 if let Action::LaunchFrom { rect, .. } = action
                     && let Some(rect) = self.motion_rect(rect)
@@ -1282,6 +1455,13 @@ impl State {
             {
                 self.request(Request::ToggleDevice(index))
             }
+            Action::ArrangeApp { .. }
+            | Action::RenameFolder { .. }
+            | Action::RemoveFromFolder(_)
+                if self.desktop.page == Page::Launcher && self.desktop.can_launch =>
+            {
+                self.arrange_apps(action)
+            }
             Action::BrowseApps { query, index }
                 if self.desktop.page == Page::Launcher
                     && self.desktop.app_page.is_some()
@@ -1290,7 +1470,7 @@ impl State {
                 self.browse_apps(query, index);
             }
             Action::Search(query)
-                if (matches!(self.desktop.page, Page::Hub | Page::Launcher)
+                if (matches!(self.desktop.page, Page::Hub | Page::Launcher | Page::Files)
                     || (query.is_empty() && self.hub_visible()))
                     && query.len() <= 1024 =>
             {
@@ -1318,9 +1498,21 @@ impl State {
             }
             Action::OpenDocument(id)
                 if self.desktop.can_search_files
+                    && self.desktop.can_launch
                     && self.desktop.documents.iter().any(|doc| doc.id == id) =>
             {
                 self.request(Request::OpenDocument(id))
+            }
+            Action::PinDocument { id, pinned }
+                if self.desktop.can_search_files
+                    && matches!(self.desktop.page, Page::Files | Page::Launcher)
+                    && self
+                        .desktop
+                        .documents
+                        .iter()
+                        .any(|doc| doc.id == id && doc.pinned != pinned) =>
+            {
+                self.request(Request::PinDocument { id, pinned })
             }
             Action::Dismiss(id) => self.request(Request::Dismiss(id)),
             Action::CopyNotification(id) => self.copy_notification(id),
@@ -1349,15 +1541,26 @@ impl State {
                         settings.pinned.insert(index.min(settings.pinned.len()), id);
                     }
                     Action::SetPinned { id, pinned } => {
-                        if !self.desktop.apps.iter().any(|app| app.id == id) {
+                        if !self.desktop.can_launch || !self.catalog.iter().any(|app| app.id == id)
+                        {
                             return;
                         }
-                        settings.pinned.retain(|other| other != &id);
-                        if pinned && settings.pinned.len() < 8 {
-                            settings.pinned.push(id);
+                        if pinned && settings.pinned.len() >= 8 && !settings.pinned.contains(&id) {
+                            self.desktop.message = Some("Unpin an app first".into());
+                        } else {
+                            settings.pinned.retain(|other| other != &id);
+                            if pinned {
+                                settings.pinned.push(id);
+                            }
+                            if self.desktop.app_page.is_some()
+                                && self.desktop.page != Page::Launcher
+                            {
+                                self.browse_apps(String::new(), 0);
+                            }
                         }
                     }
                     Action::SetVertical(enabled) => settings.vertical = enabled,
+                    Action::AutoHideShelf(enabled) => settings.auto_hide_shelf = enabled,
                     Action::SetDeviceMode(mode) => {
                         settings.device_mode = mode;
                         self.redraw = true;
@@ -1479,7 +1682,7 @@ impl State {
                     }
                 }
                 if edits_data && let Some(writer) = &self.writer {
-                    writer.submit_data(&self.desktop.settings);
+                    writer.submit_data(&self.desktop.settings, &self.library);
                 }
                 self.wm.changed = true;
             }

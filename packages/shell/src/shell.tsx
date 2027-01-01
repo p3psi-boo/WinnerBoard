@@ -2,14 +2,22 @@ import { For, Match, Show, Switch, createEffect, createMemo, createSignal, untra
 import { Image, Text, View, useViewport } from "@pocketjs/framework/solid/components";
 import {
   accent, activateWorkspace, activeDisplay, activeWorkspace, attachShell, clock, desktop, displays, focusWindow, focusedWindow,
-  motion, motionRect, onShellGesture, onShellKey, pressWidget, request, shelfPosition, showPage, slotEntry, theme, widgetEntries,
+  motion, motionRect, onContextMenu, onShellGesture, onShellKey, pressWidget, request, shelfPosition, showPage, slotEntry, theme, widgetEntries,
   workspaces, type MotionRect, type Page, type SlotEntry,
 } from "@winnerboard/sdk";
 import { AccentFill, AppIcon, Icon, TouchButton, touchStyle } from "@winnerboard/ui";
-import { type Area, Controls, Desks, Hub, Launcher, Notifications, PenTools, Settings, WidgetCard, WindowList, appKey, clip, launcherHeight, noticeCount, overviewGrid, showGroup } from "@winnerboard/widgets";
+import {
+  type Area, Capture, Controls, Desks, Hub, Launcher, Notifications, Options, PenTools, Settings, Shortcuts, WidgetCard,
+  WindowList, appKey, clip, controlsHeight, launcherHeight, noticeCount, openSettings, showGroup,
+} from "@winnerboard/widgets";
 
 const panels = {
   launcher: { title: "Launcher", width: 516, height: 496 },
+  shelfMenu: { title: "Shelf", width: 300, height: 460 },
+  clipboard: { title: "Clipboard", width: 396, height: 556 },
+  files: { title: "Recent files", width: 396, height: 512 },
+  capture: { title: "Screen capture", width: 360, height: 360 },
+  shortcuts: { title: "Keyboard shortcuts", width: 520, height: 560 },
   overview: { title: "Overview", width: 880, height: 640 },
   notifications: { title: "Notifications", width: 392, height: 372 },
   hub: { title: "Personal Hub", width: 648, height: 690 },
@@ -56,13 +64,83 @@ function deskTasks(): Task[] {
     running.delete(id);
     return [{ id, name: app.name, windows }];
   });
-  return [...entries, ...running.values()];
+  return [...entries, ...[...running.values()].sort((a, b) => Math.min(...a.windows) - Math.min(...b.windows))];
+}
+
+const [menu, setMenu] = createSignal<{ x: number; id?: string; overflow?: number }>({ x: 0 });
+
+function shelfActions(tasks: Task[]) {
+  const state = desktop()!;
+  const { id, overflow } = menu();
+  const task = tasks.find(t => t.id === id);
+  if (overflow != null && overflow < tasks.length) {
+    return tasks.slice(overflow).map(item => ({
+      app: item.id,
+      title: state.apps.find(a => a.id === item.id)?.name ?? item.name,
+      value: item.windows.length > 1 ? item.windows.length + " windows" : undefined,
+      run: () => {
+        if (item.windows.length > 1) showGroup(item.id);
+        else if (item.windows.length) request({ focusWindow: item.windows[0] });
+        else request({ launch: item.id });
+      },
+    }));
+  }
+  if (!task) return [
+    { title: "Auto-hide shelf", checked: state.settings.autoHideShelf, run: () => request({ autoHideShelf: !state.settings.autoHideShelf }) },
+    { title: "Desks & shelf", icon: "settings" as const, run: () => openSettings("Desks & shelf") },
+  ];
+  const pinned = state.settings.pinned.includes(task.id);
+  const canLaunch = state.canLaunch && state.apps.some(app => app.id === task.id);
+  const actions: { title: string; run: () => void }[] = [];
+  if (canLaunch) actions.push(
+    { title: "New window", run: () => request({ launch: task.id }) },
+    { title: pinned ? "Unpin" : "Pin to shelf", run: () => {
+      request({ setPinned: { id: task.id, pinned: !pinned } });
+      showPage("desktop");
+    } },
+  );
+  if (task.windows.length) {
+    actions.push({ title: task.windows.length > 1 ? "Show windows" : "Show window", run: () => {
+      if (task.windows.length > 1) showGroup(task.id);
+      else request({ focusWindow: task.windows[0] });
+    } });
+    actions.push({ title: task.windows.length > 1 ? "Close all windows" : "Close window", run: () => {
+      for (const id of task.windows) request({ closeWindow: id });
+      showPage("desktop");
+    } });
+  }
+  return actions;
 }
 
 function openTask(task: Task, rect: MotionRect) {
   if (task.windows.length > 1) showGroup(task.id);
   else if (task.windows.length) request({ shelfWindow: task.windows[0] });
   else request({ launchFrom: { app: task.id, rect } });
+}
+
+function clipboardItems() {
+  const state = desktop()!;
+  if (state.sharing || state.remoteControl || state.rdpSession) return [{ title: "Unavailable while sharing" }];
+  const clips = state.clipboardHistory;
+  return [
+    ...clips.map(([id, text]) => ({
+      title: text, run: () => request({ selectClip: id }), action: { icon: "close" as const, run: () => request({ removeClip: id }) },
+    })),
+    ...clips.length ? [{ title: "Clear all", run: () => request("clearClipHistory") }] : [],
+    { title: "Clipboard history", checked: state.clipboardHistoryEnabled,
+      value: !state.clipboardHistoryEnabled ? "Off for this session" : clips.length ? "Select, then paste with Ctrl + V" : "No copied text yet",
+      run: () => request({ clipboardHistory: !state.clipboardHistoryEnabled }) },
+  ];
+}
+
+function fileItems() {
+  const state = desktop()!;
+  if (!state.documents.length) return [{ title: state.canSearchFiles ? "No recent files" : "File access is off" }];
+  return state.documents.map(({ id, name, folder, pinned }) => ({
+    title: name, icon: "files" as const, value: (pinned ? "Pinned · " : "") + folder,
+    run: state.canLaunch ? () => request({ openDocument: id }) : undefined,
+    action: { icon: "pin" as const, selected: pinned, run: () => request({ pinDocument: { id, pinned: !pinned } }) },
+  }));
 }
 
 function SignedSlot(props: { entry: SlotEntry; width: number; height: number; restore?: () => void }) {
@@ -231,28 +309,30 @@ function Shelf(props: { tasks: Task[] }) {
   const desk = () => viewport().w >= (sharing() ? 602 : 432);
   const network = () => desktop()?.connection;
   const left = () => (wide() ? 182 : desk() ? 100 : 48) + (sharing() ? wide() ? 114 : 58 : 0);
-  const tray = () => wide() ? 182 : 122;
+  const files = () => desktop()?.canSearchFiles && viewport().w >= (sharing() ? 556 : 432);
+  const tray = () => (wide() ? 182 : 122) + (files() ? 48 : 0);
   const center = () => viewport().w - 40 - left() - tray();
   const custom = createMemo(() => center() >= 108 && slotEntry("shelf"));
   const shelfWidgets = createMemo(() => custom() ? [] : widgetEntries("shelf").slice(0,
     Math.max(0, Math.floor((viewport().w - 36 - left() - tray() - 208) / 104))));
   const right = () => tray() + shelfWidgets().length * 104;
   const slots = () => Math.max(1, Math.floor((viewport().w - 36 - left() - right()) / 52));
-  const tasks = createMemo(() => {
-    if (custom()) return [];
-    const tasks = props.tasks.slice();
-    const available = slots() - 1;
-    if (tasks.length > available) {
-      const focus = focusedWindow();
-      tasks.sort((a, b) => Number(b.windows.some(id => id === focus)) - Number(a.windows.some(id => id === focus)));
-    }
-    return tasks.slice(0, available);
-  });
-  const extras = () => Math.min(3, slots() - tasks().length);
+  const overflow = () => props.tasks.length > slots() - 1;
+  const tasks = () => custom() ? [] : props.tasks.slice(0, Math.max(0, slots() - 1 - Number(overflow())));
+  const extras = () => Math.min(2, slots() - tasks().length - Number(overflow()));
+  const openMenu = (x: number, id?: string, overflow?: number) => {
+    setMenu({ x, id, overflow });
+    showPage("shelfMenu");
+  };
   const [drag, setDrag] = createSignal<{ id: string; target: number }>();
   let pressed: string | undefined;
-  const start = () => (viewport().w + left() - right() - (tasks().length + extras()) * 52 + 4) / 2;
+  const start = () => (viewport().w + left() - right() - (tasks().length + extras() + Number(overflow())) * 52 + 4) / 2;
   const itemAt = (x: number) => Math.floor((x - start() + 2) / 52);
+  onContextMenu((x, y) => {
+    if (custom() || y < viewport().h - 72 || y >= viewport().h - 8) return false;
+    openMenu(x, tasks()[itemAt(x)]?.id);
+    return true;
+  });
   const iconRect = (i: number) => motionRect(viewport(), start() + i * 52 + 3, viewport().h - 61, 42, 42);
   let previous = "";
   createEffect(() => {
@@ -340,9 +420,15 @@ function Shelf(props: { tasks: Task[] }) {
                 </View>
               )}
             </For>
-            <For each={["hub", "overview", "controls"] as const}>
+            <Show when={overflow()}>
+              <View focusable onPress={() => openMenu(start() + tasks().length * 52 + 24, undefined, tasks().length)}
+                style={touchStyle()} class="w-12 items-center justify-center hover:bg-slate-200 active:bg-teal-100">
+                <Text class={dark() ? "text-lg font-bold text-white" : "text-lg font-bold text-slate-900"}>...</Text>
+              </View>
+            </Show>
+            <For each={["hub", "overview"] as const}>
               {page => (
-                <Show when={page === "overview" || extras() >= (page === "hub" ? 2 : 3)}>
+                <Show when={extras() >= (page === "hub" ? 2 : 1)}>
                   <View focusable onPress={() => toggle(page)} style={touchStyle()}
                     class={hot(page)
                       ? "w-12 items-center justify-center bg-teal-200"
@@ -364,6 +450,13 @@ function Shelf(props: { tasks: Task[] }) {
               </View>
             )}
           </For>
+          <Show when={files()}>
+            <View focusable onPress={() => toggle("files")} style={touchStyle()} class={hot("files")
+              ? "w-12 bg-teal-100 items-center justify-center"
+              : "w-12 hover:bg-slate-200 active:bg-teal-100 items-center justify-center"}>
+              <Icon name="files" size={28} />
+            </View>
+          </Show>
           <View focusable onPress={() => toggle("notifications")} style={touchStyle()} class={hot("notifications")
             ? "w-12 bg-teal-100 items-center justify-center"
             : "w-12 hover:bg-slate-200 active:bg-teal-100 items-center justify-center"}>
@@ -413,19 +506,28 @@ export function Shell(props: { slots?: ShellSlots } = {}) {
   const SettingsSlot = slots?.settings ?? Settings;
   const ControlsSlot = slots?.controls ?? Controls;
   const PenSlot = slots?.pen ?? PenTools;
+  const CaptureSlot = slots?.capture ?? Capture;
+  const ShortcutsSlot = slots?.shortcuts ?? Shortcuts;
   const tasks = createMemo(deskTasks);
+  const menuItems = createMemo(() => desktop()?.page === "shelfMenu" ? shelfActions(tasks())
+    : desktop()?.page === "clipboard" ? clipboardItems() : desktop()?.page === "files" ? fileItems() : []);
+  const Menu = (area: Area) => <Options {...area} items={menuItems()} section="" />;
+  const ShelfMenuSlot = slots?.shelfMenu ?? Menu;
+  const ClipboardSlot = slots?.clipboard ?? Menu;
+  const FilesSlot = slots?.files ?? Menu;
   const viewport = useViewport();
   const page = createMemo(() => desktop()?.page ?? "desktop");
   const keyboard = () => Math.ceil((desktop()?.keyboardHeight ?? 0) * viewport().h / (activeDisplay()?.usable[3] || viewport().h));
-  const shelf = () => !keyboard() && (viewport().h >= 324 || page() === "desktop" || page() === "home");
+  const shelf = () => !keyboard() && !desktop()?.shelfHidden && (viewport().h >= 324 || page() === "desktop" || page() === "home");
   const outputWidth = createMemo(() => activeDisplay()?.usable[2]);
   const hubWidth = createMemo(() => Math.floor((desktop()?.hubWidth ?? 0) * viewport().w / (outputWidth() || viewport().w)));
   const panelPage = createMemo(() => page() === "desktop" && hubWidth() > 0 ? "hub" : page());
   const [useDefault, setDefault] = createSignal(false);
   createEffect(() => { panelPage(); setDefault(false); });
+  const chooser = () => page() === "overview" && !!(desktop()?.switcher || desktop()?.snapSuggestion);
   const custom = createMemo(() => {
     const name = panelPage();
-    if (name === "desktop" || name === "home" || slots?.[name] || useDefault()) return;
+    if (name === "desktop" || name === "home" || slots?.[name] || useDefault() || chooser()) return;
     if (name === "notifications" && (desktop()?.agent?.allowed === false || desktop()?.agentPrompt)) return;
     return slotEntry(name);
   });
@@ -433,27 +535,24 @@ export function Shell(props: { slots?: ShellSlots } = {}) {
     const name = panelPage();
     if (name === "desktop" || name === "home") return 0;
     if (name === "hub" && hubWidth() > 0) return hubWidth() - 24;
-    const width = name === "overview" && !slots?.overview && !custom() && desktop()?.previews
-      ? Math.max(540, 32 + 280 * workspaces().reduce((n, w) => n + w.windows.length, 0))
-      : panels[name].width;
-    return Math.min(width, panels[name].width, viewport().w - 24);
+    if (name === "overview") {
+      const state = desktop()!;
+      if (state.switcher) return Math.min(viewport().w - 24, 32 + 232 * state.switcher[0].length);
+      if (state.snapSuggestion) return Math.max(224, Math.floor(viewport().w / 2) - 18);
+      if (!slots?.overview && !custom()) return viewport().w;
+    }
+    return Math.min(panels[name].width, viewport().w - 24);
   });
   const content = createMemo(() => {
     const name = panelPage();
     if (name === "desktop" || name === "home" || slots?.[name] || custom()) return;
     switch (name) {
       case "launcher": return 24 + launcherHeight(panelWidth() - 32);
-      case "overview": return 80 + overviewGrid(panelWidth() - 32).height;
-      case "controls": {
-        const state = desktop()!;
-        const count = 1 + Number(state.canAnnotate)
-          + Number(state.settings.deviceMode !== "paper" && !state.components.some(c => c.entry.mount === "theme"))
-          + Number(state.sharing) + (state.sharing && state.clipboardAvailable ? 2 : 0)
-          + Number(state.volume != null) + Number(state.brightness != null)
-          + Number(state.canLock) + (state.canControlSystem ? Number(state.system.wifi != null)
-            + Number(state.system.bluetooth != null) + Number(state.system.powerSaver != null) + Number(state.canLock && state.system.suspend) : 0);
-        return 132 + count * (state.settings.largeText ? 68 : 56);
-      }
+      case "files":
+      case "clipboard":
+      case "shelfMenu": return 80 + menuItems().length * (desktop()?.settings.largeText ? 68 : 56);
+      case "controls": return controlsHeight(panelWidth() - 32);
+      case "capture": return 80 + (desktop()?.canAnnotate ? desktop()?.captureWindow != null ? 4 : 3 : 1) * (desktop()?.settings.largeText ? 68 : 56);
       case "pen": return 80 + (desktop()?.canAnnotate ? 4 : 2) * (desktop()?.settings.largeText ? 68 : 56);
       case "notifications": return 80 + Math.max(150, noticeCount() * 96);
       case "desks": return 184 + workspaces().length * 68;
@@ -468,18 +567,29 @@ export function Shell(props: { slots?: ShellSlots } = {}) {
     const width = panelWidth();
     const pinned = name === "hub" && hubWidth() > 0;
     const available = h - (shelf() ? 96 : 24);
-    const height = pinned ? available : Math.min(spec.height, content() ?? spec.height, available);
-    const x = name === "overview" || name === "settings" ? Math.floor((w - width) / 2)
-      : pinned || name === "controls" || name === "notifications" ? w - width - 12 : 12;
-    const y = name === "overview" || name === "settings" ? Math.floor((h - (shelf() ? 72 : 0) - height) / 2) : h - height - (shelf() ? 84 : 12);
-    const titleHeight = name === "launcher" ? 0 : 56;
-    return { name, pinned, x, y, width, height, radius: theme()?.cornerRadius ?? 24, title: spec.title,
+    const overview = name === "overview" && (chooser() || (!slots?.overview && !custom()));
+    const full = overview && !chooser();
+    const snap = overview && desktop()?.snapSuggestion;
+    const height = full ? available + 24 : pinned || snap ? available
+      : overview ? Math.min(available, desktop()?.previews ? 208 : 152)
+      : Math.min(spec.height, content() ?? spec.height, available);
+    const centered = name === "overview" || name === "settings" || name === "shortcuts";
+    const x = snap ? (snap[1] ? 12 : w - width - 12)
+      : name === "shelfMenu" ? Math.max(12, Math.min(w - width - 12, Math.round(menu().x - width / 2)))
+      : centered || name === "capture" ? Math.floor((w - width) / 2)
+      : pinned || name === "controls" || name === "notifications" || name === "files" ? w - width - 12 : 12;
+    const y = centered ? Math.floor((h - (shelf() ? 72 : 0) - height) / 2) : h - height - (shelf() ? 84 : 12);
+    const titleHeight = name === "launcher" || overview ? 0 : 56;
+    return { name, pinned, full, overview, x, y, width, height, radius: full ? 0 : theme()?.cornerRadius ?? 24, title: name === "shelfMenu" && menu().id
+        ? clip(desktop()?.apps.find(a => a.id === menu().id)?.name ?? tasks().find(t => t.id === menu().id)?.name ?? spec.title, width - 104, "text-lg font-bold")
+        : spec.title,
       area: { left: x + 16, top: y + 12 + titleHeight, width: width - 32, height: height - 24 - titleHeight } };
   });
   const outputHeight = createMemo(() => activeDisplay()?.usable[3]);
+  const panelMessage = () => panel() && !panel()?.overview && !panel()?.pinned && page() !== "launcher" && desktop()?.message;
   createEffect(() => {
     const p = panel();
-    if (!p || p.pinned || p.name === "overview") return;
+    if (!p || p.pinned || (p.name === "overview" && !chooser())) return;
     const sx = (outputWidth() ?? viewport().w) / viewport().w;
     const sy = (outputHeight() ?? viewport().h) / viewport().h;
     const x = Math.floor(p.x * sx);
@@ -500,15 +610,24 @@ export function Shell(props: { slots?: ShellSlots } = {}) {
               </Show>
               <View nodeRef={motion(() => ({ opacity: 1 }), {
                   from: { opacity: p().pinned || (p().name === "overview" && desktop()?.previews) ? 1 : 0.45 },
-                })} class={desktop()?.settings.dark
+                })} class={p().full && !desktop()?.settings.highContrast
+                ? "absolute left-0 top-0 flex-col px-4 py-3"
+                : desktop()?.settings.dark
                 ? "absolute left-0 top-0 flex-col bg-slate-900 px-4 py-3 shadow-lg"
                 : desktop()?.settings.highContrast
                 ? "absolute left-0 top-0 flex-col bg-white px-4 py-3 border-2 border-slate-950"
                 : "absolute left-0 top-0 flex-col bg-slate-100 px-4 py-3 shadow-lg"}
                 style={{ translateX: p().x, translateY: p().y, width: p().width, height: p().height, radius: p().radius }}>
-                <Show when={page() !== "launcher"}>
+                <Show when={page() !== "launcher" && !p().overview}>
                   <View class="w-full h-14 flex-row items-center justify-between pl-2">
-                    <Text class={desktop()?.settings.dark ? "text-xl font-bold text-white" : "text-xl font-bold text-slate-900"}>{p().title}</Text>
+                    <View class="flex-col justify-center">
+                      <Text class={desktop()?.settings.dark ? "text-xl font-bold text-white" : "text-xl font-bold text-slate-900"}>{p().title}</Text>
+                      <Show when={panelMessage()}>{message =>
+                        <Text class={desktop()?.settings.dark ? "text-xs text-white" : "text-xs text-slate-800"}>
+                          {clip(message(), p().area.width - (page() === "hub" ? 138 : 64), "text-xs")}
+                        </Text>
+                      }</Show>
+                    </View>
                     <View class="flex-row items-center">
                       <Show when={p().name === "hub" && (p().pinned || desktop()?.canPinHub)}>
                         <TouchButton selected label={p().pinned ? "Unpin" : "Pin"} onPress={() => {
@@ -528,6 +647,10 @@ export function Shell(props: { slots?: ShellSlots } = {}) {
                   <Match when={custom()}>{entry => <SignedSlot entry={entry()} width={p().area.width} height={p().area.height}
                     restore={() => setDefault(true)} />}</Match>
                   <Match when={page() === "launcher"}><LauncherSlot {...p().area} /></Match>
+                  <Match when={page() === "shelfMenu"}><ShelfMenuSlot {...p().area} /></Match>
+                  <Match when={page() === "clipboard"}><ClipboardSlot {...p().area} /></Match>
+                  <Match when={page() === "files"}><FilesSlot {...p().area} /></Match>
+                  <Match when={p().overview}><WindowList {...p().area} /></Match>
                   <Match when={page() === "overview"}><OverviewSlot {...p().area} /></Match>
                   <Match when={page() === "notifications"}><NotificationsSlot {...p().area} /></Match>
                   <Match when={p().name === "hub"}><HubSlot {...p().area} pinned={p().pinned} /></Match>
@@ -535,12 +658,14 @@ export function Shell(props: { slots?: ShellSlots } = {}) {
                   <Match when={page() === "settings"}><SettingsSlot {...p().area} /></Match>
                   <Match when={page() === "controls"}><ControlsSlot {...p().area} /></Match>
                   <Match when={page() === "pen"}><PenSlot {...p().area} /></Match>
+                  <Match when={page() === "capture"}><CaptureSlot {...p().area} /></Match>
+                  <Match when={page() === "shortcuts"}><ShortcutsSlot {...p().area} /></Match>
                 </Switch>
               </View>
             </>
           )}
         </Show>
-        <Show when={desktop()?.message}>
+        <Show when={!panelMessage() && desktop()?.message}>
           <View class="absolute top-3 left-3 bg-white rounded-[16] px-4 py-3">
             <Text class="text-sm text-slate-900">{desktop()?.message}</Text>
           </View>

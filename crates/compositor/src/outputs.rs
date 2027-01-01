@@ -302,7 +302,7 @@ impl State {
         std::iter::once(LocalDesk {
             id: self.wm.active_id(),
             origin: self.output.current_location() + usable.loc,
-            area: self.wm.work_area(),
+            area: self.visible_work_area(),
             space: self.wm.space(),
             viewport: usable.size,
         })
@@ -477,6 +477,7 @@ impl State {
         self.recheck_pointer();
     }
 
+    #[cfg(feature = "tty")]
     pub(crate) fn saved_outputs(&self) -> Vec<SavedOutput> {
         let snapshot = |key, output: &Output, workspace| {
             let mode = output.current_mode().unwrap();

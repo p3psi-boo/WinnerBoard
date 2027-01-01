@@ -12,7 +12,7 @@ pub enum HostAction {
     Applied {
         applied: u64,
     },
-    Annotation {
+    Frame {
         #[serde(rename = "annotationReady")]
         id: u32,
     },

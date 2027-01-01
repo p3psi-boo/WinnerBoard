@@ -1,3 +1,5 @@
+mod shelf;
+
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     time::{Duration, Instant},
@@ -29,13 +31,14 @@ use smithay::{
     wayland::{compositor::get_parent, shell::wlr_layer::Layer},
 };
 
-use winnerboard_core::{DisplayKind, Page, SwipeAction};
+use winnerboard_core::{DisplayKind, Page, SwipeAction, WindowId};
 use winnerboard_motion::Axis as GestureAxis;
 
 use crate::{
     State,
     frame::{Hit, Part},
     interactive::within_slop,
+    wm::Placement,
 };
 
 const BTN_RIGHT: u32 = 0x111;
@@ -44,8 +47,10 @@ const SWIPE_SLOP: f64 = 8.0;
 
 #[derive(Default)]
 pub struct Input {
+    pub(crate) shelf: shelf::Shelf,
     pub(crate) frame_hold: Option<(Instant, Option<WlSurface>)>,
     pub(crate) pointer_active: bool,
+    pub(crate) switch_target: Option<WindowId>,
     touch_location: Point<f64, Logical>,
     consent_contacts: HashSet<(String, Option<TouchSlot>)>,
     consent_armed: bool,
@@ -53,6 +58,8 @@ pub struct Input {
     menu_click: Option<MenuClick>,
     buttons: HashSet<u32>,
     shortcuts: HashSet<Keycode>,
+    recent: Vec<WindowId>,
+    switcher: Option<WindowSwitcher>,
     touches: HashMap<TouchSlot, Option<ClientId>>,
     sequence: TouchSequence,
     edge_candidate: Option<(Edge, Point<f64, Logical>, Duration)>,
@@ -61,6 +68,14 @@ pub struct Input {
     holding: bool,
     holding_slide: bool,
     swipe: Option<Swipe>,
+}
+
+struct WindowSwitcher {
+    page: Page,
+    focus: Option<WindowId>,
+    selected: WindowId,
+    logo: bool,
+    deadline: Option<Instant>,
 }
 
 struct MenuClick {
@@ -205,6 +220,7 @@ enum Shortcut {
     MenuKey(Keysym),
     Page(Page),
     Cycle(bool),
+    FinishSwitch(bool),
     Adjacent(i32),
     Pin(usize),
     Split,
@@ -213,6 +229,7 @@ enum Shortcut {
 
 enum WindowAction {
     Move(i32),
+    Snap(bool),
     Menu,
     Fullscreen,
     Minimize,
@@ -431,6 +448,8 @@ impl State {
     }
 
     pub fn cancel_input(&mut self) {
+        self.finish_window_switcher(false);
+        self.input.shelf = shelf::Shelf::default();
         self.input.consent_contacts.clear();
         self.input.consent_armed = false;
         if self.consent.is_some() {
@@ -654,14 +673,178 @@ impl State {
         self.stop_scroll(time);
     }
 
+    fn switchable_windows(&self) -> impl Iterator<Item = WindowId> {
+        let desks = self.wm.desks.iter().enumerate();
+        let active = self.wm.active_id();
+        desks
+            .clone()
+            .filter(move |(_, (id, _))| *id == active)
+            .chain(desks.filter(move |(_, (id, _))| {
+                *id != active && (!self.extra.has_desk(*id) || self.extra.local_desk(*id))
+            }))
+            .flat_map(|(index, _)| self.wm.windows(index))
+            .map(|window| window.user_data().get::<Placement>().unwrap().id)
+    }
+
+    pub(crate) fn remember_window(&mut self, id: WindowId) {
+        if self.input.recent.first() == Some(&id) {
+            return;
+        }
+        let live: HashSet<_> = self.switchable_windows().map(|id| id.0).collect();
+        self.input
+            .recent
+            .retain(|old| *old != id && live.contains(&old.0));
+        self.input.recent.insert(0, id);
+    }
+
+    fn switcher_order(&self) -> Vec<WindowId> {
+        let windows: Vec<_> = self.switchable_windows().collect();
+        let mut remaining: HashSet<_> = windows.iter().map(|id| id.0).collect();
+        self.input
+            .recent
+            .iter()
+            .copied()
+            .chain(windows)
+            .filter(|id| {
+                if !remaining.remove(&id.0) {
+                    return false;
+                }
+                if let Some(partner) = self.snap_partner(*id) {
+                    remaining.remove(&partner.0);
+                }
+                true
+            })
+            .collect()
+    }
+
+    pub(crate) fn window_switcher(&self) -> Option<(Vec<WindowId>, WindowId)> {
+        let switcher = self.input.switcher.as_ref()?;
+        if switcher.deadline.is_some() || self.desktop.page != Page::Overview || self.lock.active()
+        {
+            return None;
+        }
+        let windows = self.switcher_order();
+        windows
+            .contains(&switcher.selected)
+            .then_some((windows, switcher.selected))
+    }
+
+    pub(crate) fn cancel_window_switcher(&mut self) {
+        self.input.switcher = None;
+    }
+
+    fn switcher_valid(&self, switcher: &WindowSwitcher) -> bool {
+        !self.lock.active()
+            && !self.lock_requested
+            && !self.locker_running
+            && self.consent.is_none()
+            && self.menu.is_none()
+            && ((switcher.deadline.is_none() && self.desktop.page == Page::Overview)
+                || (self.desktop.page == switcher.page
+                    && self.focused_window_id() == switcher.focus))
+    }
+
+    fn show_window_switcher(&mut self) {
+        self.input.switcher.as_mut().unwrap().deadline = None;
+        self.show_page(Page::Overview);
+        self.wm.changed = true;
+        self.redraw = true;
+    }
+
+    fn step_window_switcher(&mut self, reverse: bool) {
+        if self.lock_requested
+            || self.locker_running
+            || self.frame_input.active()
+            || !self.input.buttons.is_empty()
+            || !self.input.touches.is_empty()
+        {
+            return;
+        }
+        let windows = self.switcher_order();
+        if windows.is_empty() {
+            self.finish_window_switcher(false);
+            return;
+        }
+        let focus = self.focused_window_id();
+        let current = self.input.switcher.as_ref().map(|s| s.selected).or(focus);
+        let len = windows.len();
+        let selected = windows[match windows.iter().position(|&id| Some(id) == current) {
+            Some(i) if reverse => (i + len - 1) % len,
+            Some(i) => (i + 1) % len,
+            None if reverse => len - 1,
+            None => 0,
+        }];
+        if let Some(switcher) = &mut self.input.switcher {
+            switcher.selected = selected;
+            self.show_window_switcher();
+        } else {
+            self.input.switcher = Some(WindowSwitcher {
+                page: self.desktop.page,
+                focus,
+                selected,
+                logo: self.seat.get_keyboard().unwrap().modifier_state().logo,
+                deadline: Some(Instant::now() + Duration::from_millis(150)),
+            });
+        }
+    }
+
+    fn finish_window_switcher(&mut self, commit: bool) {
+        let Some(switcher) = self.input.switcher.take() else {
+            return;
+        };
+        // Skip intermediate top windows when returning to the desktop or changing desks.
+        if commit
+            && self.switcher_valid(&switcher)
+            && self.switcher_order().contains(&switcher.selected)
+        {
+            self.input.switch_target = Some(switcher.selected);
+            self.focus_window(switcher.selected);
+        } else if switcher.deadline.is_none() && self.desktop.page == Page::Overview {
+            self.panel_clip = None;
+            self.wm.changed = true;
+            self.redraw = true;
+            let restore = switcher
+                .focus
+                .filter(|_| !self.lock.active())
+                .and_then(|id| self.wm.locate(id))
+                .filter(|(_, window)| self.window_desk(window).is_some());
+            if restore.is_some() {
+                self.input.switch_target = switcher.focus;
+            }
+            self.show_page(switcher.page);
+            if let Some((_, window)) = restore
+                && self.focused_window_id() != switcher.focus
+            {
+                self.focus(Some(window));
+            }
+        }
+        self.input.switch_target = None;
+    }
+
     pub(crate) fn frame_menu_deadline(&self) -> Option<Instant> {
         self.input
             .frame_hold
             .as_ref()
             .map(|(deadline, _)| *deadline)
+            .into_iter()
+            .chain(self.input.switcher.as_ref().and_then(|s| s.deadline))
+            .chain(self.input.shelf.deadline())
+            .min()
     }
 
     pub(crate) fn fire_frame_menu(&mut self) {
+        if let Some(switcher) = &self.input.switcher {
+            if !self.switcher_valid(switcher)
+                || (self.wm.changed && !self.switcher_order().contains(&switcher.selected))
+            {
+                self.finish_window_switcher(false);
+            } else if switcher
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                self.show_window_switcher();
+            }
+        }
         let Some((_, focus)) = self
             .input
             .frame_hold
@@ -1046,6 +1229,16 @@ impl State {
                         let logo = modifiers.logo && !modifiers.ctrl && !modifiers.alt;
                         let logo_only = logo && !modifiers.shift;
                         let action = match sym {
+                            _ if state.input.switcher.is_some() => match sym {
+                                Keysym::Tab | Keysym::ISO_Left_Tab => {
+                                    Shortcut::Cycle(modifiers.shift)
+                                }
+                                Keysym::Left => Shortcut::Cycle(true),
+                                Keysym::Right => Shortcut::Cycle(false),
+                                Keysym::Return | Keysym::KP_Enter => Shortcut::FinishSwitch(true),
+                                sym if sym.is_modifier_key() => return FilterResult::Forward,
+                                _ => Shortcut::FinishSwitch(false),
+                            },
                             Keysym::Escape if logo && modifiers.shift => Shortcut::RecoverShell,
                             Keysym::Escape
                                 if modifiers.ctrl
@@ -1062,6 +1255,30 @@ impl State {
                                 Shortcut::MenuKey(sym)
                             }
                             Keysym::p | Keysym::P if logo_only => Shortcut::PenTools,
+                            Keysym::v | Keysym::V if logo_only => Shortcut::Page(Page::Clipboard),
+                            Keysym::slash
+                                if modifiers.ctrl
+                                    && modifiers.alt
+                                    && !modifiers.logo
+                                    && !modifiers.shift =>
+                            {
+                                Shortcut::Page(Page::Shortcuts)
+                            }
+                            Keysym::Print if state.desktop.can_annotate => {
+                                Shortcut::Page(Page::Capture)
+                            }
+                            Keysym::bracketleft | Keysym::bracketright if alt_only => {
+                                Shortcut::Window(WindowAction::Snap(sym == Keysym::bracketright))
+                            }
+                            Keysym::m | Keysym::M
+                                if modifiers.alt
+                                    && modifiers.shift
+                                    && !modifiers.logo
+                                    && !modifiers.ctrl
+                                    && state.desktop.can_search_files =>
+                            {
+                                Shortcut::Page(Page::Files)
+                            }
                             Keysym::z | Keysym::Z if logo_only => Shortcut::Undo,
                             Keysym::i | Keysym::I if logo_only => Shortcut::Page(Page::Settings),
                             Keysym::space if alt_only => Shortcut::Window(WindowAction::Menu),
@@ -1083,7 +1300,8 @@ impl State {
                             }
                             Keysym::h | Keysym::H if modifiers.logo => Shortcut::Page(Page::Hub),
                             Keysym::Tab | Keysym::ISO_Left_Tab
-                                if modifiers.logo || (modifiers.alt && !modifiers.ctrl) =>
+                                if logo
+                                    || (modifiers.alt && !modifiers.logo && !modifiers.ctrl) =>
                             {
                                 Shortcut::Cycle(modifiers.shift)
                             }
@@ -1128,10 +1346,20 @@ impl State {
                 }
                 if shortcut.is_none()
                     && !locked
+                    && self.input.switcher.is_none()
                     && event.state() == KeyState::Pressed
                     && let Some(surface) = keyboard.current_focus()
                 {
                     self.activation_input(serial, &surface);
+                }
+                // Forward modifier releases before switching focus so clients never retain Alt/Super.
+                if event.state() == KeyState::Released
+                    && let Some(switcher) = &self.input.switcher
+                {
+                    let modifiers = keyboard.modifier_state();
+                    if (switcher.logo && !modifiers.logo) || (!switcher.logo && !modifiers.alt) {
+                        self.finish_window_switcher(true);
+                    }
                 }
                 match shortcut.flatten() {
                     Some(Shortcut::ConsentKey(sym)) => {
@@ -1171,7 +1399,8 @@ impl State {
                         self.dismiss_page()
                     }
                     Some(Shortcut::Page(page)) => self.show_page(page),
-                    Some(Shortcut::Cycle(reverse)) => self.cycle_window(reverse),
+                    Some(Shortcut::Cycle(reverse)) => self.step_window_switcher(reverse),
+                    Some(Shortcut::FinishSwitch(commit)) => self.finish_window_switcher(commit),
                     Some(Shortcut::Adjacent(direction)) => self.adjacent(direction),
                     Some(Shortcut::Pin(index)) => self.activate_pin(index),
                     Some(Shortcut::Split) => self.toggle_split(),
@@ -1205,6 +1434,7 @@ impl State {
                             WindowAction::Fullscreen => self.toggle_fullscreen(id),
                             WindowAction::Minimize => self.shelf_window(id),
                             WindowAction::Maximize => self.toggle_maximize(id),
+                            WindowAction::Snap(right) => self.snap_window(id, right),
                             WindowAction::Close => self.close_window(id),
                             WindowAction::Move(direction) => {
                                 let target = (index as i32 + direction)
@@ -1244,6 +1474,7 @@ impl State {
                 let pointer = self.seat.get_pointer().unwrap();
                 let button = event.button_code();
                 if event.state() == ButtonState::Pressed {
+                    self.input.switcher.take_if(|s| s.deadline.is_some());
                     self.input.clear_menu_click();
                 }
                 let location = pointer.current_location();
@@ -1657,6 +1888,7 @@ impl State {
                 }
             }
             InputEvent::TouchDown { event } => {
+                self.input.switcher.take_if(|s| s.deadline.is_some());
                 self.input.pointer_active = false;
                 self.input.clear_menu_click();
                 let location = position(&event);
@@ -2030,8 +2262,14 @@ impl State {
                     } => {}
                     TouchSequence::Possible {
                         edge: Edge::Bottom, ..
+                    } => {
+                        if self.desktop.shelf_hidden {
+                            self.input.shelf.reveal_until =
+                                Some(Instant::now() + Duration::from_secs(3));
+                        }
+                        self.restore_slide();
                     }
-                    | TouchSequence::Dragging { .. } => {
+                    TouchSequence::Dragging { .. } => {
                         if let TouchSequence::Dragging { delta, target, .. } = self.input.sequence
                             && delta.x.abs() > delta.y.abs()
                         {

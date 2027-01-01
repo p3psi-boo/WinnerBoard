@@ -25,6 +25,7 @@ enum Item {
     Maximize,
     Fullscreen,
     Snap(bool),
+    Ungroup,
     Close,
 }
 
@@ -209,11 +210,18 @@ impl State {
                 Item::Fullscreen,
             ));
         }
+        let snapped = self.wm.snapped(&window);
         for (right, label) in [(false, "Snap left"), (true, "Snap right")] {
-            if self.wm.can_snap(&window, right) {
-                let unsnap = self.wm.snapped(&window) == Some(right);
+            let unsnap = snapped == Some(right);
+            if unsnap || self.wm.can_snap(&window, right) {
                 items.push((if unsnap { "Float" } else { label }, "", Item::Snap(right)));
             }
+        }
+        if self
+            .snap_partner(window.user_data().get::<Placement>().unwrap().id)
+            .is_some()
+        {
+            items.push(("Ungroup", "", Item::Ungroup));
         }
         items.push(("Close", "Alt+F4", Item::Close));
         let height = items.len() as i32 * HEIGHT + 2 * MARGIN;
@@ -325,6 +333,7 @@ impl State {
             Item::Maximize => self.toggle_maximize(id),
             Item::Fullscreen => self.toggle_fullscreen(id),
             Item::Snap(right) => self.snap_window(id, right),
+            Item::Ungroup => self.ungroup_window(id),
             Item::Close => self.close_window(id),
         }
     }
